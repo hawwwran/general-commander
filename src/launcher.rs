@@ -5,8 +5,9 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::thread;
+use std::process::Command;
+
+use crate::spawn;
 
 /// Blocks until the desktop has taken the file; a program it starts is not waited for.
 pub fn open(path: &Path) -> io::Result<()> {
@@ -37,30 +38,13 @@ fn run(path: &Path) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         command.current_dir(dir);
     }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    // Waited for on a thread of its own, so that it leaves no zombie when it ends.
-    thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    spawn::detached(command)
 }
 
 fn open_with_default(path: &Path) -> io::Result<()> {
-    let output = Command::new("gio")
-        .arg("open")
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let said = String::from_utf8_lossy(&output.stderr);
-        Err(io::Error::other(said.trim().to_owned()))
-    }
+    let mut command = Command::new("gio");
+    command.arg("open").arg(path);
+    spawn::checked(command).map(drop)
 }
 
 #[cfg(test)]

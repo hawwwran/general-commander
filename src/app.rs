@@ -8,24 +8,31 @@ use std::time::Duration;
 
 use iced::alignment::Vertical;
 use iced::event::{self, Event};
-use iced::keyboard::{self, Key, Modifiers, key::Named};
+use iced::keyboard::{
+    self, Key, Modifiers,
+    key::{Code, Named, Physical},
+};
 use iced::widget::{button, center, column, container, opaque, row, stack, text};
 use iced::{Element, Length, Size, Subscription, Task, window};
 
 use crate::dialog::{self, Dialog};
+use crate::editor;
 use crate::fs::{self, Entry, Location};
 use crate::launcher;
 use crate::ops::{self, Existing, Job, Tracker, Transfer};
 use crate::pane::{self, Motion, Pane};
 use crate::theme;
 use crate::ui::{here, plain};
+use crate::viewer::{self, Viewer};
 
 const BAR_HEIGHT: f32 = 36.0;
 /// How often the progress of a job is drawn again.
 const TICK: Duration = Duration::from_millis(150);
 
 /// The bar under the panes: what its buttons say and the key each one stands for.
-const BAR: [(&str, Named); 4] = [
+const BAR: [(&str, Named); 6] = [
+    ("F3 View", Named::F3),
+    ("F4 Edit", Named::F4),
     ("F5 Copy", Named::F5),
     ("F6 Move", Named::F6),
     ("F7 New folder", Named::F7),
@@ -62,6 +69,7 @@ pub enum Message {
     Resized(Size),
     Launched(Side, Result<(), String>),
     Dialog(dialog::Message),
+    Viewer(viewer::Message),
     /// A folder was made or an entry renamed in the pane; the name is what it is now.
     Changed(Side, Result<OsString, String>),
     JobDone(Result<(), String>),
@@ -75,6 +83,8 @@ pub enum Message {
 enum Modal {
     Ask(Dialog, Pending),
     Working(Working),
+    /// Takes the whole window, not a box over it.
+    Viewing(Box<Viewer>),
 }
 
 /// What the answer to a dialog sets off.
@@ -94,6 +104,7 @@ pub struct App {
     panes: [Pane; 2],
     active: Side,
     modal: Option<Modal>,
+    window_height: f32,
     #[cfg(feature = "tasket")]
     probe: tasket_probe::Probe,
 }
@@ -126,6 +137,7 @@ impl App {
             panes: [left, right],
             active: Side::Left,
             modal: None,
+            window_height: 0.0,
             #[cfg(feature = "tasket")]
             probe: tasket_probe::Probe::new(),
         }
@@ -161,8 +173,12 @@ impl App {
             Message::Key(key, modifiers) => self.key(&key, modifiers),
             Message::WindowOpened(id) => window::size(id).map(Message::Resized),
             Message::Resized(size) => {
+                self.window_height = size.height;
                 for pane in &mut self.panes {
                     pane.set_height(size.height - BAR_HEIGHT);
+                }
+                if let Some(Modal::Viewing(viewer)) = &mut self.modal {
+                    viewer.set_height(size.height);
                 }
                 Task::none()
             }
@@ -178,6 +194,13 @@ impl App {
                 };
                 let outcome = dialog.update(message);
                 self.answer(outcome)
+            }
+            Message::Viewer(message) => {
+                let Some(Modal::Viewing(viewer)) = &mut self.modal else {
+                    return Task::none();
+                };
+                let action = viewer.update(message);
+                self.viewer_did(action)
             }
             Message::Changed(side, Ok(name)) => Task::batch([
                 self.refresh(side, Some(name)),
@@ -212,6 +235,10 @@ impl App {
                 }
                 return Task::none();
             }
+            Some(Modal::Viewing(viewer)) => {
+                let action = viewer.key(key);
+                return self.viewer_did(action);
+            }
             None => {}
         }
         let message = match key.as_ref() {
@@ -219,6 +246,8 @@ impl App {
                 self.active = self.active.other();
                 return Task::none();
             }
+            Key::Named(Named::F3) => return self.view_file(),
+            Key::Named(Named::F4) => return self.edit_file(),
             Key::Named(Named::F5) => return self.ask_transfer(false),
             Key::Named(Named::F6) if modifiers.shift() => return self.ask_rename(),
             Key::Named(Named::F6) => return self.ask_transfer(true),
@@ -264,6 +293,60 @@ impl App {
             fs::off_thread(move || launcher::open(&local)),
             move |launched| Message::Launched(side, launched),
         )
+    }
+
+    /// F3: the file under the cursor, whatever is selected.
+    fn view_file(&mut self) -> Task<Message> {
+        let pane = &mut self.panes[self.active.index()];
+        let Some(entry) = pane.cursor_entry().filter(|entry| !entry.is_dir) else {
+            return Task::none();
+        };
+        let path = pane.location().dir.join(&entry.name);
+        let Some(local) = pane.location().backend.local_path(&path) else {
+            pane.notify("Files of this location cannot be viewed".to_owned());
+            return Task::none();
+        };
+        let title = format!("{}{}", pane.location().backend.label(), path.display());
+        let (viewer, task) = Viewer::open(title, local, self.window_height);
+        self.modal = Some(Modal::Viewing(Box::new(viewer)));
+        task.map(Message::Viewer)
+    }
+
+    /// F4: the file under the cursor, in the user's editor.
+    fn edit_file(&mut self) -> Task<Message> {
+        let side = self.active;
+        let pane = &mut self.panes[side.index()];
+        let Some(entry) = pane.cursor_entry().filter(|entry| !entry.is_dir) else {
+            return Task::none();
+        };
+        let path = pane.location().dir.join(&entry.name);
+        let Some(local) = pane.location().backend.local_path(&path) else {
+            pane.notify("Files of this location cannot be edited".to_owned());
+            return Task::none();
+        };
+        Task::perform(
+            fs::off_thread(move || editor::open(&local)),
+            move |started| Message::Launched(side, started),
+        )
+    }
+
+    fn viewer_did(&mut self, action: viewer::Action) -> Task<Message> {
+        match action {
+            viewer::Action::None => Task::none(),
+            viewer::Action::Run(task) => task.map(Message::Viewer),
+            viewer::Action::Close => {
+                self.modal = None;
+                Task::none()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn viewer(&mut self) -> Option<&mut Viewer> {
+        match &mut self.modal {
+            Some(Modal::Viewing(viewer)) => Some(viewer),
+            _ => None,
+        }
     }
 
     fn ask(&mut self, dialog: Dialog, pending: Pending) -> Task<Message> {
@@ -490,15 +573,16 @@ impl App {
             .spacing(1)
             .height(Length::Fill);
         let window = column![panes, bar()];
-        let content: Element<'_, Message> = match &self.modal {
-            None => window.into(),
-            Some(modal) => {
-                let over = match modal {
-                    Modal::Ask(dialog, _) => dialog.view().map(Message::Dialog),
-                    Modal::Working(working) => working.view(),
-                };
-                stack![window, opaque(center(over).style(theme::dim))].into()
-            }
+        let over = match &self.modal {
+            None => None,
+            Some(Modal::Ask(dialog, _)) => Some(dialog.view().map(Message::Dialog)),
+            Some(Modal::Working(working)) => Some(working.view()),
+            Some(Modal::Viewing(_)) => None,
+        };
+        let content: Element<'_, Message> = match (&self.modal, over) {
+            (Some(Modal::Viewing(viewer)), _) => viewer.view().map(Message::Viewer),
+            (_, Some(over)) => stack![window, opaque(center(over).style(theme::dim))].into(),
+            (_, None) => window.into(),
         };
         #[cfg(feature = "tasket")]
         let content = self.probe.wrap(content, Message::Probe);
@@ -577,12 +661,21 @@ fn entry_name(typed: &str) -> Result<OsString, &'static str> {
 fn key_pressed(event: Event, status: event::Status, _window: window::Id) -> Option<Message> {
     let Event::Keyboard(keyboard::Event::KeyPressed {
         key,
+        physical_key,
         modifiers,
         repeat,
         ..
     }) = event
     else {
         return None;
+    };
+    // The number row types letters on some layouts, the Czech one among them: the keys
+    // the viewer's modes are on are told by where they are.
+    let key = match physical_key {
+        Physical::Code(Code::Digit1) => Key::Character("1".into()),
+        Physical::Code(Code::Digit2) => Key::Character("2".into()),
+        Physical::Code(Code::Digit3) => Key::Character("3".into()),
+        _ => key,
     };
     let escape = matches!(key, Key::Named(Named::Escape));
     if status == event::Status::Captured && !escape {

@@ -1,17 +1,21 @@
 //! `general-commander`: a two-pane file manager with FTP.
 
 mod app;
+mod config;
 mod dialog;
+mod editor;
 mod fs;
 mod launcher;
 mod ops;
 mod pane;
+mod spawn;
 #[cfg(test)]
 mod testdir;
 mod theme;
 mod ui;
 #[cfg(test)]
 mod view_tests;
+mod viewer;
 
 use iced::window;
 

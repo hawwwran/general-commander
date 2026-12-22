@@ -162,7 +162,14 @@ fn the_bar_names_the_function_keys() {
     let (left, right) = (TestDir::new(), TestDir::new());
     let app = app(&left, &right);
     let mut ui = screen(&app);
-    for text in ["F5 Copy", "F6 Move", "F7 New folder", "F8 Delete"] {
+    for text in [
+        "F3 View",
+        "F4 Edit",
+        "F5 Copy",
+        "F6 Move",
+        "F7 New folder",
+        "F8 Delete",
+    ] {
         assert!(ui.find(text).is_ok(), "{text} is not on the bar");
     }
 }
@@ -184,4 +191,40 @@ fn rename_refuses_a_name_that_is_taken() {
     let _ = app.update(Message::Dialog(crate::dialog::Message::Submitted));
     assert!(screen(&app).find("b.txt is there already").is_ok());
     assert_eq!(fs::read(left.path().join("b.txt")).unwrap(), b"b");
+}
+
+#[test]
+fn f3_shows_the_file_and_escape_brings_the_panes_back() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    fs::write(left.path().join("notes.txt"), "first line\nsecond line\n").unwrap();
+
+    let mut app = app(&left, &right);
+    key(&mut app, Named::F3);
+    assert!(app.viewer().is_none(), "the parent row is no file to view");
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::F3);
+    app.viewer()
+        .expect("F3 on a file opens the viewer")
+        .settle();
+    keep(&app, "viewer-text");
+    {
+        let mut ui = screen(&app);
+        for text in ["first line", "second line", "1 Text", "3 Hex", "Esc Close"] {
+            assert!(ui.find(text).is_ok(), "{text} is not in the viewer");
+        }
+        assert!(ui.find("F5 Copy").is_err());
+    }
+
+    let _ = app.update(Message::Key(Key::Character("3".into()), Modifiers::empty()));
+    app.viewer().unwrap().settle();
+    keep(&app, "viewer-hex");
+    assert!(
+        screen(&app)
+            .find("00000000  66 69 72 73 74 20 6c 69  6e 65 0a 73 65 63 6f 6e  |first line.secon|")
+            .is_ok()
+    );
+
+    key(&mut app, Named::Escape);
+    assert!(app.viewer().is_none());
+    assert!(screen(&app).find("F5 Copy").is_ok());
 }
