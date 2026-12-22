@@ -44,6 +44,7 @@ impl Message {
                     | pane::Message::Opened(_)
                     | pane::Message::EditPath
                     | pane::Message::CopyPath
+                    | pane::Message::Sorted(_)
             ),
             Self::Chosen(_) | Self::Closed(_) | Self::Added => true,
         }

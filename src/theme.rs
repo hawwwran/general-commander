@@ -191,6 +191,14 @@ pub fn row(theme: &Theme, cursor: bool, active: bool) -> container::Style {
     }
 }
 
+/// The thumb of a list's scrollbar, stronger under the pointer and while dragged.
+pub fn scrollbar(theme: &Theme, lit: bool) -> Color {
+    Color {
+        a: if lit { 0.6 } else { 0.35 },
+        ..colors(theme).muted
+    }
+}
+
 /// A tab. The one shown is a piece of the side under it.
 pub fn tab(theme: &Theme, status: button::Status, shown: bool, active: bool) -> button::Style {
     let colors = colors(theme);

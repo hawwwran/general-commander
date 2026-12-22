@@ -632,3 +632,24 @@ fn the_copy_button_says_that_the_path_is_copied() {
     app.tell_pane(Side::Right, pane::Message::CopyPath);
     assert!(screen(&app).find("Path copied").is_ok());
 }
+
+#[test]
+fn a_long_list_has_a_scrollbar_and_a_title_says_what_orders_it() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    for number in 0..40 {
+        let size = (number * 37) % 400 + 1;
+        fs::write(
+            left.path().join(format!("file-{number:02}.txt")),
+            vec![b'x'; size],
+        )
+        .unwrap();
+    }
+    let mut app = app(&left, &right);
+    assert!(screen(&app).find("Name \u{2191}").is_ok());
+    app.tell_pane(Side::Left, pane::Message::Sorted(pane::Column::Size));
+    app.tell_pane(Side::Left, pane::Message::ScrolledTo(12));
+    keep(&app, "sorted");
+    let mut ui = screen(&app);
+    assert!(ui.find("Size \u{2193}").is_ok());
+    assert!(ui.find("Name").is_ok());
+}

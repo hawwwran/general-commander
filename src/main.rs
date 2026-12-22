@@ -13,6 +13,7 @@ mod netrc;
 mod ops;
 mod pane;
 mod scratch;
+mod scrollbar;
 mod spawn;
 mod tabs;
 #[cfg(test)]

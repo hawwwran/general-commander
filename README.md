@@ -3,7 +3,8 @@
 A two-pane file manager for Linux with FTP, driven from the keyboard. Written in Rust
 with [Iced](https://iced.rs).
 
-Each side has tabs. The window follows the desktop's light or dark setting.
+Each side has tabs. A click on a column's title orders the list by it, and again turns
+the order round. The window follows the desktop's light or dark setting.
 
 ## Keys
 

@@ -4,6 +4,7 @@
 //! moves that window itself, so a directory of any size costs the same to draw and the
 //! cursor decides what is in view.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -13,11 +14,14 @@ use std::time::SystemTime;
 use chrono::{DateTime, Local};
 use iced::alignment::{Horizontal, Vertical};
 use iced::mouse::ScrollDelta;
-use iced::widget::{Id, button, column, container, mouse_area, operation, row, text, text_input};
+use iced::widget::{
+    Id, button, column, container, mouse_area, operation, row, stack, text, text_input,
+};
 use iced::{Element, Length, Padding, Task, Theme, mouse};
 
 use crate::fs::{self, Entry, Location};
 use crate::icon;
+use crate::scrollbar::scrollbar;
 use crate::theme;
 use crate::ui::plain;
 
@@ -60,11 +64,76 @@ pub enum Message {
     Opened(usize),
     /// Rows to scroll by, positive towards the top of the list.
     Scrolled(f32),
+    /// The row the scrollbar was dragged to have at the top.
+    ScrolledTo(usize),
+    /// A click on the title of the column.
+    Sorted(Column),
     /// The path in the header becomes a field to type in.
     EditPath,
     PathTyped(String),
     PathSubmitted,
     CopyPath,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Column {
+    Name,
+    Size,
+    Modified,
+}
+
+/// What the entries are ordered by. Folders come first whatever it is.
+#[derive(Clone, Copy)]
+struct Order {
+    by: Column,
+    descending: bool,
+}
+
+impl Order {
+    /// After a click on the title of `column`: its other direction, or for a column
+    /// that did not order the list, the direction one looks for first: names from A,
+    /// the largest and the newest at the top.
+    fn clicked(self, column: Column) -> Self {
+        if self.by == column {
+            Self {
+                descending: !self.descending,
+                ..self
+            }
+        } else {
+            Self {
+                by: column,
+                descending: column != Column::Name,
+            }
+        }
+    }
+
+    fn sort(self, entries: &mut [Entry]) {
+        // By name whatever its case; what the column leaves equal stays in that order.
+        entries.sort_by_cached_key(|entry| {
+            (
+                entry.name.to_string_lossy().to_lowercase(),
+                entry.name.clone(),
+            )
+        });
+        if self.by == Column::Name && self.descending {
+            entries.reverse();
+        }
+        entries.sort_by(|a, b| {
+            let by_column = match self.by {
+                Column::Name => Ordering::Equal,
+                // A folder's size says nothing: folders stay by name.
+                Column::Size if a.is_dir => Ordering::Equal,
+                Column::Size => a.size.cmp(&b.size),
+                Column::Modified => a.modified.cmp(&b.modified),
+            };
+            let by_column = if self.descending {
+                by_column.reverse()
+            } else {
+                by_column
+            };
+            b.is_dir.cmp(&a.is_dir).then(by_column)
+        });
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -88,6 +157,7 @@ pub enum Action {
 pub struct Pane {
     location: Location,
     entries: Vec<Entry>,
+    order: Order,
     cursor: usize,
     top: usize,
     visible_rows: usize,
@@ -124,6 +194,10 @@ impl Pane {
         let mut pane = Self {
             location: location.clone(),
             entries: Vec::new(),
+            order: Order {
+                by: Column::Name,
+                descending: false,
+            },
             cursor: 0,
             top: 0,
             visible_rows: 1,
@@ -223,7 +297,10 @@ impl Pane {
     }
 
     pub fn update(&mut self, message: Message) -> Action {
-        if !matches!(message, Message::Listed { .. } | Message::Scrolled(_)) {
+        if !matches!(
+            message,
+            Message::Listed { .. } | Message::Scrolled(_) | Message::ScrolledTo(_)
+        ) {
             self.notice = None;
         }
         // Anything done to the list ends the typing: the field no longer has the keys.
@@ -274,6 +351,21 @@ impl Pane {
             }
             Message::Scrolled(rows) => {
                 self.scroll(rows);
+                Action::None
+            }
+            Message::ScrolledTo(top) => {
+                self.top = top.min(self.top_limit());
+                self.scroll_rest = 0.0;
+                Action::None
+            }
+            Message::Sorted(column) => {
+                self.order = self.order.clicked(column);
+                let under_cursor = self.entry_at(self.cursor).map(|entry| entry.name.clone());
+                self.order.sort(&mut self.entries);
+                if let Some(row) = under_cursor.and_then(|name| self.row_of(&name)) {
+                    self.cursor = row;
+                }
+                self.keep_cursor_visible();
                 Action::None
             }
             Message::EditPath => {
@@ -335,14 +427,7 @@ impl Pane {
                 return;
             }
         };
-        // Directories first, then by name whatever its case.
-        entries.sort_by_cached_key(|entry| {
-            (
-                !entry.is_dir,
-                entry.name.to_string_lossy().to_lowercase(),
-                entry.name.clone(),
-            )
-        });
+        self.order.sort(&mut entries);
         self.location = heading.location;
         self.entries = entries;
         if heading.reload {
@@ -474,29 +559,53 @@ impl Pane {
 impl Pane {
     pub fn view(&self, active: bool) -> Element<'_, Message> {
         let header = self.header(active);
-        let column_title = |title| plain(title).size(SMALL).style(quiet);
+        // A click on a title orders the list by its column, and again turns it round.
+        let column_title =
+            |column: Column, title: &str, width: Length, side: Horizontal| {
+                let orders = self.order.by == column;
+                let title = match (orders, self.order.descending) {
+                    (false, _) => title.to_owned(),
+                    (true, false) => format!("{title} \u{2191}"),
+                    (true, true) => format!("{title} \u{2193}"),
+                };
+                let title = plain(title).size(SMALL).width(width).align_x(side).style(
+                    move |theme: &Theme| text::Style {
+                        color: (!orders).then(|| theme::muted(theme)),
+                    },
+                );
+                mouse_area(title)
+                    .interaction(mouse::Interaction::Pointer)
+                    .on_press(Message::Sorted(column))
+            };
         let titles = band(
             TITLES_HEIGHT,
             row![
-                column_title("Name").width(Length::Fill),
-                column_title("Size")
-                    .width(SIZE_WIDTH)
-                    .align_x(Horizontal::Right),
-                column_title("Modified").width(MODIFIED_WIDTH),
+                column_title(Column::Name, "Name", Length::Fill, Horizontal::Left),
+                column_title(Column::Size, "Size", SIZE_WIDTH.into(), Horizontal::Right),
+                column_title(
+                    Column::Modified,
+                    "Modified",
+                    MODIFIED_WIDTH.into(),
+                    Horizontal::Left
+                ),
             ]
             .spacing(COLUMN_GAP)
             .into(),
         );
         let in_view = self.top..self.row_count().min(self.top + self.visible_rows);
         let rows = column(in_view.map(|index| self.row(index, active)));
-        let list = mouse_area(
-            container(rows)
-                .height(Length::Fill)
-                .width(Length::Fill)
-                .padding(LIST_PADDING)
-                .clip(true),
-        )
-        .on_scroll(|delta| {
+        let rows = container(rows)
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .padding(LIST_PADDING)
+            .clip(true);
+        let bar = scrollbar(
+            self.top,
+            self.visible_rows,
+            self.row_count(),
+            Message::ScrolledTo,
+        );
+        let list = mouse_area(stack![rows, bar]).on_scroll(|delta| {
             Message::Scrolled(match delta {
                 ScrollDelta::Lines { y, .. } => y * WHEEL_ROWS,
                 ScrollDelta::Pixels { y, .. } => y / ROW_HEIGHT,
@@ -751,6 +860,56 @@ mod tests {
         assert_eq!(names(&pane), ["Docs", "zoo", "Alpha.txt", "beta.txt"]);
         assert_eq!(pane.row_count(), 5);
         assert!(pane.entry_at(0).is_none());
+    }
+
+    #[test]
+    fn a_click_on_a_title_orders_by_its_column_and_again_turns_it_round() {
+        let sized = |name: &str, is_dir: bool, size: u64, age: u64| Entry {
+            size,
+            modified: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(age)),
+            ..entry(name, is_dir)
+        };
+        let (mut pane, _) = Pane::new(Location::local("/home/user".into()));
+        listed(
+            &mut pane,
+            vec![
+                sized("b.txt", false, 300, 10),
+                sized("a.txt", false, 100, 30),
+                sized("c.txt", false, 300, 20),
+                sized("zoo", true, 4096, 5),
+                sized("ant", true, 0, 40),
+            ],
+        );
+        pane.update(Message::Pressed(pane.row_of("a.txt".as_ref()).unwrap()));
+
+        pane.update(Message::Sorted(Column::Size));
+        assert_eq!(names(&pane), ["ant", "zoo", "b.txt", "c.txt", "a.txt"]);
+        assert_eq!(pane.entry_at(pane.cursor).unwrap().name, "a.txt");
+        pane.update(Message::Sorted(Column::Size));
+        assert_eq!(names(&pane), ["ant", "zoo", "a.txt", "b.txt", "c.txt"]);
+
+        pane.update(Message::Sorted(Column::Modified));
+        assert_eq!(names(&pane), ["ant", "zoo", "a.txt", "c.txt", "b.txt"]);
+        pane.update(Message::Sorted(Column::Name));
+        assert_eq!(names(&pane), ["ant", "zoo", "a.txt", "b.txt", "c.txt"]);
+        pane.update(Message::Sorted(Column::Name));
+        assert_eq!(names(&pane), ["zoo", "ant", "c.txt", "b.txt", "a.txt"]);
+
+        // The order holds in the next folder too.
+        pane.update(Message::Pressed(1));
+        pane.update(Message::Enter);
+        listed(&mut pane, vec![entry("one", false), entry("two", false)]);
+        assert_eq!(names(&pane), ["two", "one"]);
+    }
+
+    #[test]
+    fn the_scrollbar_moves_the_view_within_the_list() {
+        let mut pane = pane_with_files(20);
+        pane.set_height(height_for_rows(5.0));
+        pane.update(Message::ScrolledTo(7));
+        assert_eq!((pane.top, pane.cursor), (7, 0));
+        pane.update(Message::ScrolledTo(500));
+        assert_eq!(pane.top, 16, "21 rows, 5 in view");
     }
 
     #[test]
