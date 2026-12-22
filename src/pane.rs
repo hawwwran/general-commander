@@ -38,7 +38,7 @@ const PATH_FIELD_PADDING: [f32; 2] = [3.0, 7.0];
 /// Around the picture on the button that copies the path.
 const COPY_PADDING: f32 = 5.0;
 /// What a pane draws above and under its list.
-const AROUND_LIST: f32 = HEADER_HEIGHT + TITLES_HEIGHT + FOOTER_HEIGHT + 2.0 * DIVIDER;
+const AROUND_LIST: f32 = HEADER_HEIGHT + TITLES_HEIGHT + FOOTER_HEIGHT + 3.0 * DIVIDER;
 /// Rows a notch of the mouse wheel moves the list by.
 const WHEEL_ROWS: f32 = 3.0;
 
@@ -517,7 +517,16 @@ impl Pane {
                 None => plain(self.summary()).size(SMALL).style(quiet).into(),
             },
         );
-        column![header, titles, divider(), list, divider(), footer].into()
+        column![
+            header,
+            divider(),
+            titles,
+            divider(),
+            list,
+            divider(),
+            footer
+        ]
+        .into()
     }
 
     /// The path, which a click turns into a field, and the button that copies it.
@@ -581,6 +590,7 @@ impl Pane {
         })
         .align_y(Vertical::Center)
         .clip(true)
+        .style(move |theme| theme::header(theme, active))
         .into()
     }
 

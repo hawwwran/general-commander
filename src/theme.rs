@@ -8,7 +8,11 @@ use std::sync::LazyLock;
 
 use iced::theme::Palette;
 use iced::widget::{button, container, text_input};
-use iced::{Border, Color, Theme, color};
+use iced::{Border, Color, Theme, border, color};
+
+const SIDE_RADIUS: f32 = 10.0;
+/// How far the band of a side's header goes from the side's colour towards the text's.
+const HEADER_SHADE: f32 = 0.045;
 
 struct Colors {
     /// What the sides, the tabs and the bar lie on.
@@ -138,9 +142,28 @@ pub fn side(theme: &Theme, active: bool) -> container::Style {
         border: Border {
             color: frame,
             width: 1.0,
-            radius: 10.0.into(),
+            radius: SIDE_RADIUS.into(),
         },
         ..filled(background, colors.text)
+    }
+}
+
+/// The band at the top of a side, with the path: a shade off the list under it, so that
+/// the two read as apart. Its upper corners follow the side's frame from the inside.
+pub fn header(theme: &Theme, active: bool) -> container::Style {
+    let colors = colors(theme);
+    let side = if active {
+        colors.surface
+    } else {
+        colors.resting
+    };
+    container::Style {
+        background: Some(mix(side, colors.text, HEADER_SHADE).into()),
+        border: Border {
+            radius: border::Radius::default().top(SIDE_RADIUS - 1.0),
+            ..Border::default()
+        },
+        ..container::Style::default()
     }
 }
 
