@@ -19,6 +19,7 @@ to change, green for a file that can be run, and orange for what is selected.
 | Arrows, PgUp, PgDn, Home, End | Move the cursor |
 | Enter | Go into a folder; run a program; open any other file in its application |
 | Backspace | The parent folder |
+| Letters, digits | Look for a name by typing it: the cursor goes to the first name that begins with what was typed, or has it. Down and Up go to the next and the one before, Backspace takes a character back, Escape or any other key ends it |
 | Insert, Space | Select (Insert moves on) |
 | Ctrl+click | Put the row into the selection, or take it out |
 | Shift+click, Shift with a cursor key | Select the rows from the one clicked last, or the one the cursor was on, to this one |

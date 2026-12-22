@@ -66,6 +66,14 @@ pub enum Message {
     Extend(Motion),
     SelectAll,
     Deselect,
+    /// Characters typed over the list: the cursor goes to the first name they are in.
+    Search(String),
+    /// Takes the last character of the search back.
+    SearchBack,
+    /// To the next name the search finds, or with false to the one before.
+    SearchStep(bool),
+    /// Any message but these three ends the search; this one does nothing else.
+    SearchEnd,
     /// A click on the row, which selects as the keys held say: see [`Held`].
     Pressed(usize),
     /// A click in the list under its last row.
@@ -186,6 +194,8 @@ pub struct Pane {
     /// row clicked last, or the one the cursor was on when Shift came into it.
     anchor: Option<usize>,
     held: Held,
+    /// What was typed over the list to find a name, while that goes on.
+    search: Option<String>,
     /// Tells the listing asked for last from one a newer request overtook.
     generation: u64,
     heading: Option<Heading>,
@@ -227,6 +237,7 @@ impl Pane {
             selected: BTreeSet::new(),
             anchor: None,
             held: Held::default(),
+            search: None,
             generation: 0,
             heading: None,
             notice: None,
@@ -265,6 +276,15 @@ impl Pane {
     }
 
     /// The header shows the folder again, and what was typed is gone.
+    /// Names are being looked for by typing, which changes what some keys do.
+    pub fn is_searching(&self) -> bool {
+        self.search.is_some()
+    }
+
+    pub fn end_search(&mut self) {
+        self.search = None;
+    }
+
     pub fn drop_path_edit(&mut self) {
         self.typed_path = None;
     }
@@ -342,6 +362,17 @@ impl Pane {
         ) {
             self.notice = None;
         }
+        if !matches!(
+            message,
+            Message::Listed { .. }
+                | Message::Scrolled(_)
+                | Message::ScrolledTo(_)
+                | Message::Search(_)
+                | Message::SearchBack
+                | Message::SearchStep(_)
+        ) {
+            self.search = None;
+        }
         // Anything done to the list ends the typing: the field no longer has the keys.
         if !matches!(
             message,
@@ -402,6 +433,46 @@ impl Pane {
                 }
                 Action::None
             }
+            Message::Search(typed) => {
+                let mut search = self.search.clone().unwrap_or_default();
+                search.push_str(&typed);
+                // A character that leads to no name is not taken, so that what is
+                // shown as typed is always in the name under the cursor.
+                if let Some(&row) = self.found(&search).first() {
+                    self.search = Some(search);
+                    self.put_cursor(row);
+                }
+                Action::None
+            }
+            Message::SearchBack => {
+                if let Some(search) = &mut self.search {
+                    search.pop();
+                    if search.is_empty() {
+                        self.search = None;
+                    }
+                }
+                Action::None
+            }
+            Message::SearchStep(forward) => {
+                let found = self.search.as_deref().map(|search| self.found(search));
+                if let Some(found) = found.filter(|found| !found.is_empty()) {
+                    // Round the end to the other end.
+                    let row = if forward {
+                        found
+                            .iter()
+                            .find(|row| **row > self.cursor)
+                            .or(found.first())
+                    } else {
+                        found
+                            .iter()
+                            .rfind(|row| **row < self.cursor)
+                            .or(found.last())
+                    };
+                    self.put_cursor(*row.unwrap_or(&self.cursor));
+                }
+                Action::None
+            }
+            Message::SearchEnd => Action::None,
             Message::Pressed(index) => {
                 self.press(index);
                 Action::None
@@ -503,6 +574,7 @@ impl Pane {
                 .retain(|name| present.contains(name.as_os_str()));
         } else {
             self.selected.clear();
+            self.search = None;
             self.cursor = 0;
             self.top = 0;
         }
@@ -535,6 +607,31 @@ impl Pane {
     fn row_of(&self, name: &OsStr) -> Option<usize> {
         let index = self.entries.iter().position(|entry| entry.name == name)?;
         Some(index + usize::from(self.has_parent()))
+    }
+
+    /// The rows whose names begin with `search`, whatever the case; where none does,
+    /// the rows whose names have it anywhere.
+    fn found(&self, search: &str) -> Vec<usize> {
+        let search = search.to_lowercase();
+        let first = usize::from(self.has_parent());
+        let names: Vec<String> = self
+            .entries
+            .iter()
+            .map(|entry| entry.name.to_string_lossy().to_lowercase())
+            .collect();
+        let rows = |fits: &dyn Fn(&String) -> bool| -> Vec<usize> {
+            (first..)
+                .zip(&names)
+                .filter(|(_, name)| fits(name))
+                .map(|(row, _)| row)
+                .collect()
+        };
+        let begin = rows(&|name| name.starts_with(&search));
+        if begin.is_empty() {
+            rows(&|name| name.contains(&search))
+        } else {
+            begin
+        }
     }
 
     fn enter(&mut self) -> Action {
@@ -725,8 +822,9 @@ impl Pane {
             });
         let footer = band(
             FOOTER_HEIGHT,
-            match &self.notice {
-                Some(notice) => {
+            match (&self.search, &self.notice) {
+                (Some(search), _) => plain(format!("Search: {search}")).size(SMALL).into(),
+                (None, Some(notice)) => {
                     let failed = notice.failed;
                     plain(notice.text.as_str())
                         .size(SMALL)
@@ -735,7 +833,7 @@ impl Pane {
                         })
                         .into()
                 }
-                None => plain(self.summary()).size(SMALL).style(quiet).into(),
+                (None, None) => plain(self.summary()).size(SMALL).style(quiet).into(),
             },
         );
         column![
@@ -1359,6 +1457,52 @@ mod tests {
         pane.update(Message::SelectAll);
         pane.update(Message::PressedBeside);
         assert!(pane.selected.is_empty());
+    }
+
+    #[test]
+    fn typing_takes_the_cursor_to_the_name() {
+        let (mut pane, _) = Pane::new(Location::local("/home/user".into()));
+        let names = ["Makefile", "main.rs", "map.txt", "notes.md", "old-map.txt"];
+        listed(
+            &mut pane,
+            names.iter().map(|name| entry(name, false)).collect(),
+        );
+        let under_cursor = |pane: &Pane| pane.cursor_entry().unwrap().name.clone();
+        let search = |pane: &mut Pane, typed: &str| pane.update(Message::Search(typed.into()));
+
+        search(&mut pane, "m");
+        assert_eq!(under_cursor(&pane), "main.rs", "the case does not count");
+        search(&mut pane, "A");
+        search(&mut pane, "p");
+        assert_eq!(under_cursor(&pane), "map.txt");
+        assert_eq!(pane.search.as_deref(), Some("mAp"));
+
+        // Nothing has `mapx` in its name: the character is not taken.
+        search(&mut pane, "x");
+        assert_eq!(pane.search.as_deref(), Some("mAp"));
+
+        pane.update(Message::SearchBack);
+        pane.update(Message::SearchStep(true));
+        assert_eq!(
+            under_cursor(&pane),
+            "main.rs",
+            "round the end, to the first"
+        );
+        pane.update(Message::SearchStep(false));
+        assert_eq!(under_cursor(&pane), "map.txt");
+        assert!(pane.is_searching());
+
+        pane.update(Message::Move(Motion::Down));
+        assert!(!pane.is_searching(), "another key ends the search");
+
+        // Where no name begins with it, one that has it anywhere.
+        search(&mut pane, "-map");
+        assert_eq!(under_cursor(&pane), "old-map.txt");
+        pane.update(Message::SearchBack);
+        pane.update(Message::SearchBack);
+        pane.update(Message::SearchBack);
+        pane.update(Message::SearchBack);
+        assert!(!pane.is_searching());
     }
 
     #[test]

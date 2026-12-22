@@ -84,8 +84,8 @@ impl Side {
 #[derive(Debug, Clone)]
 pub enum Message {
     Pane(Side, tabs::Message),
-    /// A key pressed in that window.
-    Key(window::Id, Key, Modifiers),
+    /// A key pressed in that window, with the text it types, if it types any.
+    Key(window::Id, Key, Modifiers, Option<String>),
     /// A click on the bar, which stands for the key.
     Bar(Key, Modifiers),
     WindowOpened(window::Id),
@@ -368,9 +368,9 @@ impl App {
                 }
                 self.tabs(side, message)
             }
-            Message::Key(window, key, modifiers) => {
+            Message::Key(window, key, modifiers, typed) => {
                 if self.queue_window != Some(window) {
-                    self.key(&key, modifiers)
+                    self.key(&key, modifiers, typed.as_deref())
                 } else if matches!(key, Key::Named(Named::Escape)) {
                     window::close(window)
                 } else {
@@ -379,7 +379,7 @@ impl App {
             }
             Message::Bar(key, modifiers) => {
                 self.drop_path_edits();
-                self.key(&key, modifiers)
+                self.key(&key, modifiers, None)
             }
             Message::WindowOpened(window) | Message::WindowResized(window, _)
                 if self.queue_window == Some(window) =>
@@ -481,7 +481,24 @@ impl App {
         }
     }
 
-    fn key(&mut self, key: &Key, modifiers: Modifiers) -> Task<Message> {
+    fn key(&mut self, key: &Key, modifiers: Modifiers, typed: Option<&str>) -> Task<Message> {
+        // A modifier is pressed for the key that follows, and is no key of its own:
+        // Shift before a capital must not end the search the capital goes on with.
+        if matches!(
+            key,
+            Key::Named(
+                Named::Shift
+                    | Named::Control
+                    | Named::Alt
+                    | Named::AltGraph
+                    | Named::Super
+                    | Named::Meta
+                    | Named::CapsLock
+                    | Named::NumLock
+            )
+        ) {
+            return Task::none();
+        }
         match &mut self.modal {
             Some(Modal::Ask(dialog, _)) => {
                 let outcome = dialog.key(key);
@@ -517,6 +534,12 @@ impl App {
             }
             return Task::none();
         }
+        if let Some(message) = self.search_key(key, modifiers, typed) {
+            return self.pane(self.active, message);
+        }
+        // Any other key ends the search, also one that never reaches the pane, as Tab
+        // and the function keys.
+        self.panes[self.active.index()].current_mut().end_search();
         let message = match key.as_ref() {
             Key::Named(Named::Tab) if modifiers.command() => {
                 let forward = !modifiers.shift();
@@ -761,6 +784,30 @@ impl App {
                 self.modal = None;
                 Task::none()
             }
+        }
+    }
+
+    /// What the key does to the search for a name by typing, if it is one for that:
+    /// a character begins or goes on with one, and while one goes on, some keys that
+    /// do other things otherwise belong to it.
+    fn search_key(
+        &self,
+        key: &Key,
+        modifiers: Modifiers,
+        typed: Option<&str>,
+    ) -> Option<pane::Message> {
+        let searching = self.panes[self.active.index()].current().is_searching();
+        match key.as_ref() {
+            Key::Named(Named::Backspace) if searching => Some(pane::Message::SearchBack),
+            Key::Named(Named::Escape) if searching => Some(pane::Message::SearchEnd),
+            Key::Named(Named::ArrowDown) if searching => Some(pane::Message::SearchStep(true)),
+            Key::Named(Named::ArrowUp) if searching => Some(pane::Message::SearchStep(false)),
+            // Space selects, unless it is a space in the name being typed.
+            Key::Named(Named::Space) if !searching => None,
+            _ if modifiers.command() || modifiers.alt() => None,
+            _ => typed
+                .filter(|typed| !typed.is_empty() && !typed.chars().any(char::is_control))
+                .map(|typed| pane::Message::Search(typed.to_owned())),
         }
     }
 
@@ -1409,6 +1456,7 @@ fn key_pressed(event: Event, status: event::Status, window: window::Id) -> Optio
         physical_key,
         modifiers,
         repeat,
+        text,
         ..
     }) = event
     else {
@@ -1432,7 +1480,8 @@ fn key_pressed(event: Event, status: event::Status, window: window::Id) -> Optio
             Named::ArrowUp | Named::ArrowDown | Named::PageUp | Named::PageDown | Named::Insert
         )
     );
-    (!repeat || moves).then_some(Message::Key(window, key, modifiers))
+    let typed = text.map(|text| text.to_string());
+    (!repeat || moves).then_some(Message::Key(window, key, modifiers, typed))
 }
 
 #[cfg(test)]

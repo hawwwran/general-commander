@@ -40,7 +40,17 @@ fn app(left: &TestDir, right: &TestDir) -> App {
 
 /// A key pressed in the window with the panes: any window that is not the queue's.
 fn press(app: &mut App, key: Key, modifiers: Modifiers) {
-    let _ = app.update(Message::Key(window::Id::unique(), key, modifiers));
+    let typed = typed_by(&key, modifiers);
+    let _ = app.update(Message::Key(window::Id::unique(), key, modifiers, typed));
+}
+
+/// The text the key types, as the desktop gives it with the key.
+fn typed_by(key: &Key, modifiers: Modifiers) -> Option<String> {
+    match key {
+        Key::Character(typed) if !modifiers.control() => Some(typed.to_string()),
+        Key::Named(Named::Space) => Some(" ".to_owned()),
+        _ => None,
+    }
 }
 
 fn key(app: &mut App, named: Named) {
@@ -750,7 +760,7 @@ fn f2_queues_a_copy_that_its_own_window_lists() {
 
     // A key in the queue's window is not one for the files.
     let delete = Key::Named(Named::Delete);
-    let _ = app.update(Message::Key(window, delete.clone(), Modifiers::SHIFT));
+    let _ = app.update(Message::Key(window, delete.clone(), Modifiers::SHIFT, None));
     let asked = |app: &App| screen(app).find("This cannot be undone.").is_ok();
     assert!(!asked(&app), "no dialog came up");
     press(&mut app, delete, Modifiers::SHIFT);
@@ -832,4 +842,52 @@ fn rows_have_pictures_and_only_the_unusual_ones_a_colour() {
     ] {
         assert!(ui.find(name).is_ok(), "{name} is not on the window");
     }
+}
+
+#[test]
+fn typing_looks_for_a_name_and_takes_some_keys_while_it_does() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    for name in ["alpha.txt", "my file.txt", "my-other.txt"] {
+        fs::write(left.path().join(name), b"12345").unwrap();
+    }
+    let mut app = app(&left, &right);
+    let character = |app: &mut App, typed: &str| {
+        press(app, Key::Character(typed.into()), Modifiers::empty());
+    };
+
+    character(&mut app, "m");
+    // Shift comes as a key of its own before the capital it is held for.
+    key(&mut app, Named::Shift);
+    press(&mut app, Key::Character("Y".into()), Modifiers::SHIFT);
+    assert!(screen(&app).find("Search: mY").is_ok());
+    key(&mut app, Named::Backspace);
+    character(&mut app, "y");
+    key(&mut app, Named::Space);
+    keep(&app, "search");
+    assert!(screen(&app).find("Search: my ").is_ok(), "a space is typed");
+    key(&mut app, Named::Backspace);
+    assert!(screen(&app).find("Search: my").is_ok(), "and taken back");
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::Escape);
+    assert!(screen(&app).find("Files: 3, folders: 0").is_ok());
+
+    // The search is over: Space selects again, the row the search left the cursor on.
+    key(&mut app, Named::Space);
+    assert!(screen(&app).find("Selected: 1, 5 bytes").is_ok());
+    key(&mut app, Named::F8);
+    assert!(screen(&app).find("my-other.txt").is_ok());
+
+    // A key that does not go to the list ends the search too.
+    key(&mut app, Named::Escape);
+    key(&mut app, Named::Escape);
+    character(&mut app, "a");
+    assert!(screen(&app).find("Search: a").is_ok());
+    key(&mut app, Named::Tab);
+    key(&mut app, Named::Tab);
+    assert!(screen(&app).find("Search: a").is_err());
+
+    // With Ctrl a letter is a command, not a search.
+    key(&mut app, Named::Escape);
+    press(&mut app, Key::Character("a".into()), Modifiers::CTRL);
+    assert!(screen(&app).find("Selected: 3, 15 bytes").is_ok());
 }
