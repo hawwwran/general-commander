@@ -767,3 +767,36 @@ fn f2_queues_a_copy_that_its_own_window_lists() {
     press(&mut app, Key::Named(Named::F2), Modifiers::SHIFT);
     assert!(app.queue_window().is_some(), "Shift+F2 brings it back");
 }
+
+#[test]
+fn ctrl_and_shift_change_what_a_click_selects() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        fs::write(left.path().join(name), b"12345").unwrap();
+    }
+    let mut app = app(&left, &right);
+    let click = |app: &mut App, held: Modifiers, row: usize| {
+        let _ = app.update(Message::Held(held));
+        app.tell_pane(Side::Left, pane::Message::Pressed(row));
+    };
+    let summary = |app: &App, text: &str| screen(app).find(text).is_ok();
+
+    // Row 0 is the parent folder.
+    click(&mut app, Modifiers::empty(), 1);
+    click(&mut app, Modifiers::CTRL, 3);
+    assert!(summary(&app, "Selected: 2, 10 bytes"));
+    click(&mut app, Modifiers::SHIFT, 4);
+    keep(&app, "selection-range");
+    assert!(summary(&app, "Selected: 2, 10 bytes"), "c.txt and d.txt");
+    click(&mut app, Modifiers::empty(), 2);
+    assert!(summary(&app, "Files: 4, folders: 0"));
+
+    press(&mut app, Key::Character("a".into()), Modifiers::CTRL);
+    assert!(summary(&app, "Selected: 4, 20 bytes"));
+    key(&mut app, Named::Escape);
+    assert!(summary(&app, "Files: 4, folders: 0"));
+
+    press(&mut app, Key::Named(Named::ArrowDown), Modifiers::SHIFT);
+    press(&mut app, Key::Named(Named::ArrowDown), Modifiers::SHIFT);
+    assert!(summary(&app, "Selected: 3, 15 bytes"));
+}

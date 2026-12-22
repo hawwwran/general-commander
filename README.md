@@ -16,6 +16,10 @@ follows the desktop's light or dark setting.
 | Enter | Go into a folder; run a program; open any other file in its application |
 | Backspace | The parent folder |
 | Insert, Space | Select (Insert moves on) |
+| Ctrl+click | Put the row into the selection, or take it out |
+| Shift+click, Shift with a cursor key | Select the rows from the one clicked last, or the one the cursor was on, to this one |
+| Ctrl+A | Select all |
+| Escape, a click under the last row | Select nothing |
 | Ctrl+R | Read the folder again |
 | Ctrl+L, a click on the path | Type the path of the folder to show; Enter goes there, Escape leaves it |
 | F3 | View the file: text, raw characters or hex (1, 2, 3 switch) |

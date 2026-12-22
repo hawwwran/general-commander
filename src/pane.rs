@@ -60,7 +60,14 @@ pub enum Message {
     Select {
         advance: bool,
     },
+    /// Moves the cursor and selects the rows from where the selecting began to it.
+    Extend(Motion),
+    SelectAll,
+    Deselect,
+    /// A click on the row, which selects as the keys held say: see [`Held`].
     Pressed(usize),
+    /// A click in the list under its last row.
+    PressedBeside,
     Opened(usize),
     /// Rows to scroll by, positive towards the top of the list.
     Scrolled(f32),
@@ -146,6 +153,15 @@ pub enum Motion {
     End,
 }
 
+/// The keys that change what a click on a row selects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Held {
+    /// Ctrl: the row joins the selection, or leaves it.
+    pub toggle: bool,
+    /// Shift: the rows from where the selecting began to this one.
+    pub range: bool,
+}
+
 /// What the app does after the pane took a message.
 pub enum Action {
     None,
@@ -164,6 +180,10 @@ pub struct Pane {
     /// What a touchpad scrolled beyond the last whole row.
     scroll_rest: f32,
     selected: BTreeSet<OsString>,
+    /// The row a range is selected from, by Shift with a click or a cursor key: the
+    /// row clicked last, or the one the cursor was on when Shift came into it.
+    anchor: Option<usize>,
+    held: Held,
     /// Tells the listing asked for last from one a newer request overtook.
     generation: u64,
     heading: Option<Heading>,
@@ -203,6 +223,8 @@ impl Pane {
             visible_rows: 1,
             scroll_rest: 0.0,
             selected: BTreeSet::new(),
+            anchor: None,
+            held: Held::default(),
             generation: 0,
             heading: None,
             notice: None,
@@ -281,6 +303,12 @@ impl Pane {
 
     pub fn clear_selection(&mut self) {
         self.selected.clear();
+        self.anchor = None;
+    }
+
+    /// The keys the next click on a row comes with.
+    pub fn hold(&mut self, held: Held) {
+        self.held = held;
     }
 
     /// Reads the directory again, with the cursor on `focus`, or left where it is.
@@ -333,7 +361,28 @@ impl Pane {
                 Action::None
             }
             Message::Move(motion) => {
+                self.anchor = None;
                 self.move_cursor(motion);
+                Action::None
+            }
+            Message::Extend(motion) => {
+                let anchor = self.anchor.unwrap_or(self.cursor);
+                self.move_cursor(motion);
+                self.selected.clear();
+                self.select_rows(anchor, self.cursor);
+                self.anchor = Some(anchor);
+                Action::None
+            }
+            Message::SelectAll => {
+                self.selected = self
+                    .entries
+                    .iter()
+                    .map(|entry| entry.name.clone())
+                    .collect();
+                Action::None
+            }
+            Message::Deselect | Message::PressedBeside => {
+                self.clear_selection();
                 Action::None
             }
             Message::Enter => self.enter(),
@@ -345,13 +394,14 @@ impl Pane {
                 {
                     self.selected.insert(name);
                 }
+                self.anchor = None;
                 if advance {
                     self.move_cursor(Motion::Down);
                 }
                 Action::None
             }
             Message::Pressed(index) => {
-                self.put_cursor(index);
+                self.press(index);
                 Action::None
             }
             Message::Opened(index) => {
@@ -370,6 +420,7 @@ impl Pane {
             Message::Sorted(column) => {
                 self.order = self.order.clicked(column);
                 let under_cursor = self.entry_at(self.cursor).map(|entry| entry.name.clone());
+                self.anchor = None;
                 self.order.sort(&mut self.entries);
                 if let Some(row) = under_cursor.and_then(|name| self.row_of(&name)) {
                     self.cursor = row;
@@ -439,6 +490,7 @@ impl Pane {
         self.order.sort(&mut entries);
         self.location = heading.location;
         self.entries = entries;
+        self.anchor = None;
         if heading.reload {
             let present: HashSet<&OsStr> = self
                 .entries
@@ -515,6 +567,53 @@ impl Pane {
             Motion::End => last,
         };
         self.keep_cursor_visible();
+    }
+
+    /// A click on a row, as the file managers of the desktops take it. Alone it leaves
+    /// only the cursor, which is what an operation acts on when nothing is selected.
+    fn press(&mut self, row: usize) {
+        let row = row.min(self.last_row());
+        match self.held {
+            Held {
+                range: true,
+                toggle,
+            } => {
+                let anchor = self.anchor.unwrap_or(self.cursor);
+                if !toggle {
+                    self.selected.clear();
+                }
+                self.select_rows(anchor, row);
+                self.anchor = Some(anchor);
+            }
+            Held { toggle: true, .. } => {
+                // The row under the cursor was what an operation would have taken:
+                // it stays in when another row joins it.
+                if self.selected.is_empty() && self.cursor != row {
+                    self.select_rows(self.cursor, self.cursor);
+                }
+                if let Some(name) = self.entry_at(row).map(|entry| entry.name.clone())
+                    && !self.selected.remove(&name)
+                {
+                    self.selected.insert(name);
+                }
+                self.anchor = Some(row);
+            }
+            Held { .. } => {
+                self.selected.clear();
+                self.anchor = Some(row);
+            }
+        }
+        self.put_cursor(row);
+    }
+
+    /// Adds the rows from one to the other, both included, to the selection. Not the
+    /// `..` row.
+    fn select_rows(&mut self, one: usize, other: usize) {
+        for row in one.min(other)..=one.max(other) {
+            if let Some(entry) = self.entry_at(row) {
+                self.selected.insert(entry.name.clone());
+            }
+        }
     }
 
     fn put_cursor(&mut self, row: usize) {
@@ -614,12 +713,14 @@ impl Pane {
             self.row_count(),
             Message::ScrolledTo,
         );
-        let list = mouse_area(stack![rows, bar]).on_scroll(|delta| {
-            Message::Scrolled(match delta {
-                ScrollDelta::Lines { y, .. } => y * WHEEL_ROWS,
-                ScrollDelta::Pixels { y, .. } => y / ROW_HEIGHT,
-            })
-        });
+        let list = mouse_area(stack![rows, bar])
+            .on_press(Message::PressedBeside)
+            .on_scroll(|delta| {
+                Message::Scrolled(match delta {
+                    ScrollDelta::Lines { y, .. } => y * WHEEL_ROWS,
+                    ScrollDelta::Pixels { y, .. } => y / ROW_HEIGHT,
+                })
+            });
         let footer = band(
             FOOTER_HEIGHT,
             match &self.notice {
@@ -1094,6 +1195,118 @@ mod tests {
         assert_eq!(pane.selected.len(), 1);
         assert!(pane.selected.contains(OsStr::new("file-01")));
         assert_eq!(pane.entry_at(pane.cursor).unwrap().name, "file-02");
+    }
+
+    /// The names selected, in the order of the list.
+    fn selected(pane: &Pane) -> Vec<&str> {
+        names(pane)
+            .into_iter()
+            .filter(|name| pane.selected.contains(OsStr::new(name)))
+            .collect()
+    }
+
+    fn click(pane: &mut Pane, row: usize, toggle: bool, range: bool) {
+        pane.hold(Held { toggle, range });
+        pane.update(Message::Pressed(row));
+    }
+
+    // Row 0 is `..`, so file-00 is on row 1.
+
+    #[test]
+    fn a_click_alone_leaves_only_the_cursor() {
+        let mut pane = pane_with_files(5);
+        pane.update(Message::SelectAll);
+        assert_eq!(selected(&pane).len(), 5);
+        click(&mut pane, 3, false, false);
+        assert!(pane.selected.is_empty());
+        assert_eq!(pane.cursor, 3);
+        assert_eq!(pane.marked()[0].name, "file-02");
+    }
+
+    #[test]
+    fn a_click_with_ctrl_puts_the_row_in_or_takes_it_out() {
+        let mut pane = pane_with_files(5);
+        click(&mut pane, 1, false, false);
+        click(&mut pane, 3, true, false);
+        assert_eq!(
+            selected(&pane),
+            ["file-00", "file-02"],
+            "the clicked row stays in"
+        );
+        click(&mut pane, 5, true, false);
+        click(&mut pane, 3, true, false);
+        assert_eq!(selected(&pane), ["file-00", "file-04"]);
+        assert_eq!(pane.cursor, 3);
+
+        // From the `..` row there is nothing to keep in.
+        let mut pane = pane_with_files(5);
+        click(&mut pane, 2, true, false);
+        assert_eq!(selected(&pane), ["file-01"]);
+    }
+
+    #[test]
+    fn a_click_with_shift_selects_from_the_row_clicked_before() {
+        let mut pane = pane_with_files(8);
+        click(&mut pane, 3, false, false);
+        click(&mut pane, 6, false, true);
+        assert_eq!(
+            selected(&pane),
+            ["file-02", "file-03", "file-04", "file-05"]
+        );
+        // Another one is from the same row, not from the last.
+        click(&mut pane, 1, false, true);
+        assert_eq!(selected(&pane), ["file-00", "file-01", "file-02"]);
+        assert_eq!(pane.cursor, 1);
+
+        // With Ctrl too, the range joins what is selected.
+        click(&mut pane, 8, true, false);
+        click(&mut pane, 7, true, true);
+        assert_eq!(
+            selected(&pane),
+            ["file-00", "file-01", "file-02", "file-06", "file-07"]
+        );
+
+        // Up to the top, the `..` row stays out.
+        click(&mut pane, 2, false, false);
+        click(&mut pane, 0, false, true);
+        assert_eq!(selected(&pane), ["file-00", "file-01"]);
+    }
+
+    #[test]
+    fn shift_with_a_cursor_key_selects_from_where_it_began() {
+        let mut pane = pane_with_files(8);
+        pane.update(Message::Move(Motion::Down));
+        pane.update(Message::Move(Motion::Down));
+        pane.update(Message::Extend(Motion::Down));
+        pane.update(Message::Extend(Motion::Down));
+        assert_eq!(selected(&pane), ["file-01", "file-02", "file-03"]);
+        pane.update(Message::Extend(Motion::Up));
+        assert_eq!(selected(&pane), ["file-01", "file-02"]);
+        pane.update(Message::Extend(Motion::Home));
+        assert_eq!(selected(&pane), ["file-00", "file-01"]);
+        pane.update(Message::Extend(Motion::End));
+        assert_eq!(selected(&pane).len(), 7, "from file-01 to the last");
+
+        // A move without Shift keeps what is selected, and the next range starts anew.
+        pane.update(Message::Move(Motion::Home));
+        pane.update(Message::Move(Motion::Down));
+        assert_eq!(selected(&pane).len(), 7);
+        pane.update(Message::Extend(Motion::Down));
+        assert_eq!(selected(&pane), ["file-00", "file-01"]);
+    }
+
+    #[test]
+    fn all_is_selected_at_once_and_let_go_at_once() {
+        let mut pane = pane_with_files(3);
+        pane.update(Message::SelectAll);
+        assert_eq!(selected(&pane), ["file-00", "file-01", "file-02"]);
+        assert_eq!(pane.summary(), "Selected: 3, 30 bytes");
+        pane.update(Message::Deselect);
+        assert!(pane.selected.is_empty());
+
+        pane.update(Message::SelectAll);
+        pane.update(Message::PressedBeside);
+        assert!(pane.selected.is_empty());
     }
 
     #[test]

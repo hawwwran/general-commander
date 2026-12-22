@@ -45,6 +45,7 @@ impl Message {
             Self::Pane(_, message) => matches!(
                 message,
                 pane::Message::Pressed(_)
+                    | pane::Message::PressedBeside
                     | pane::Message::Opened(_)
                     | pane::Message::EditPath
                     | pane::Message::CopyPath

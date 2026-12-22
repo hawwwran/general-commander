@@ -94,6 +94,8 @@ pub enum Message {
     /// The size of the window with the panes.
     Resized(Size),
     Queue(queue::Message),
+    /// The modifier keys held from now on.
+    Held(Modifiers),
     Launched(Side, Result<(), String>),
     Dialog(dialog::Message),
     Viewer(viewer::Message),
@@ -205,6 +207,8 @@ pub struct App {
     session: session::Store,
     edits: Edits,
     queue: Queue,
+    /// The keys that change what a click selects.
+    held: pane::Held,
     /// The window with the panes; none in a test, and once it is closed while the
     /// queue still copies.
     main_window: Option<window::Id>,
@@ -291,6 +295,7 @@ impl App {
             session: session::Store::nowhere(),
             edits: Edits::default(),
             queue: Queue::default(),
+            held: pane::Held::default(),
             main_window: None,
             queue_window: None,
             #[cfg(feature = "tasket")]
@@ -321,6 +326,7 @@ impl App {
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             event::listen_with(key_pressed),
+            event::listen_with(modifiers_held),
             iced::system::theme_changes().map(Message::Mode),
             // The size at boot can be asked for before the window exists, and not every
             // desktop sends a resize when it opens.
@@ -358,6 +364,7 @@ impl App {
                     self.panes[side.other().index()]
                         .current_mut()
                         .drop_path_edit();
+                    self.panes[side.index()].current_mut().hold(self.held);
                 }
                 self.tabs(side, message)
             }
@@ -381,6 +388,13 @@ impl App {
             }
             Message::WindowOpened(window) => window::size(window).map(Message::Resized),
             Message::WindowClosed(window) => self.window_closed(window),
+            Message::Held(modifiers) => {
+                self.held = pane::Held {
+                    toggle: modifiers.command(),
+                    range: modifiers.shift(),
+                };
+                Task::none()
+            }
             Message::Queue(message) => match self.queue.update(message) {
                 queue::Action::None => Task::none(),
                 queue::Action::Ended { next, stopped } => {
@@ -525,12 +539,30 @@ impl App {
             Key::Named(Named::F6) => return self.ask_transfer(Carry::Move),
             Key::Named(Named::F7) => return self.ask_new_folder(),
             Key::Named(Named::F8 | Named::Delete) => return self.ask_delete(modifiers.shift()),
-            Key::Named(Named::ArrowUp) => pane::Message::Move(Motion::Up),
-            Key::Named(Named::ArrowDown) => pane::Message::Move(Motion::Down),
-            Key::Named(Named::PageUp) => pane::Message::Move(Motion::PageUp),
-            Key::Named(Named::PageDown) => pane::Message::Move(Motion::PageDown),
-            Key::Named(Named::Home) => pane::Message::Move(Motion::Home),
-            Key::Named(Named::End) => pane::Message::Move(Motion::End),
+            Key::Named(
+                moves @ (Named::ArrowUp
+                | Named::ArrowDown
+                | Named::PageUp
+                | Named::PageDown
+                | Named::Home
+                | Named::End),
+            ) => {
+                let motion = match moves {
+                    Named::ArrowUp => Motion::Up,
+                    Named::ArrowDown => Motion::Down,
+                    Named::PageUp => Motion::PageUp,
+                    Named::PageDown => Motion::PageDown,
+                    Named::Home => Motion::Home,
+                    _ => Motion::End,
+                };
+                if modifiers.shift() {
+                    pane::Message::Extend(motion)
+                } else {
+                    pane::Message::Move(motion)
+                }
+            }
+            Key::Character("a" | "A") if modifiers.command() => pane::Message::SelectAll,
+            Key::Named(Named::Escape) => pane::Message::Deselect,
             Key::Named(Named::Enter) => pane::Message::Enter,
             Key::Named(Named::Backspace) => pane::Message::Parent,
             Key::Named(Named::Insert) => pane::Message::Select { advance: true },
@@ -1356,6 +1388,18 @@ fn window_settings(size: Size) -> window::Settings {
             ..Default::default()
         },
         ..window::Settings::default()
+    }
+}
+
+/// The modifier keys as they are held, and none once the window has lost the keyboard,
+/// where a key let go is not told of.
+fn modifiers_held(event: Event, _: event::Status, _: window::Id) -> Option<Message> {
+    match event {
+        Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+            Some(Message::Held(modifiers))
+        }
+        Event::Window(window::Event::Unfocused) => Some(Message::Held(Modifiers::empty())),
+        _ => None,
     }
 }
 
