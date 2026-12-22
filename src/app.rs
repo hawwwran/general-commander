@@ -199,6 +199,8 @@ struct Working {
     fetch: Option<Fetch>,
     /// The answer to a file that is there already is for all that follow too.
     for_rest: bool,
+    /// The job, to offer it again should it stop half way.
+    job: Option<Job>,
 }
 
 pub struct App {
@@ -411,6 +413,7 @@ impl App {
             }
             Message::Queue(message) => match self.queue.update(message) {
                 queue::Action::None => Task::none(),
+                queue::Action::Run(task) => task.map(Message::Queue),
                 queue::Action::Ended { next, stopped } => {
                     let reread = |side: Side| move |message| Message::Pane(side, message);
                     // A copy that did not get through brings the queue's window
@@ -720,6 +723,7 @@ impl App {
             tracker: Arc::clone(&tracker),
             fetch: Some(fetch.clone()),
             for_rest: false,
+            job: None,
         }));
         Task::perform(
             fs::off_thread(move || fetch.run(&tracker)),
@@ -920,6 +924,7 @@ impl App {
             entries: entries.clone(),
             to: to.location().clone(),
             existing,
+            resume: false,
         };
         let job = |existing| {
             if moving {
@@ -1249,6 +1254,7 @@ impl App {
             tracker: Arc::clone(&tracker),
             fetch: None,
             for_rest: false,
+            job: Some(job.clone()),
         }));
         Task::perform(
             fs::off_thread(move || ops::run(&job, &tracker)),
@@ -1260,6 +1266,7 @@ impl App {
     /// active one says how it went.
     fn job_done(&mut self, done: Result<(), String>) -> Task<Message> {
         let mut report = None;
+        let mut again = None;
         if let Some(Modal::Working(working)) = self.modal.take() {
             let state = working.tracker.state();
             let mut counted = format!("{}: {}", working.verb, state.done);
@@ -1267,7 +1274,22 @@ impl App {
                 counted.push_str(&format!(", skipped: {}", state.skipped));
             }
             report = Some(counted);
+            again = working
+                .job
+                .filter(|job| matches!(job, Job::Copy(_) | Job::Move(_)));
         }
+        // A copy or a move that failed half way, which the user did not stop, can go
+        // on from there.
+        let retry = match (&done, again) {
+            (Err(err), Some(job)) if err != ops::CANCELLED => {
+                let lines = vec![
+                    err.clone(),
+                    "Try again? What went over already is not sent again.".to_owned(),
+                ];
+                Some((Dialog::confirm("It stopped", lines, &["Retry"], 0), job))
+            }
+            _ => None,
+        };
         for tabs in &mut self.panes {
             tabs.current_mut().clear_selection();
         }
@@ -1282,7 +1304,13 @@ impl App {
             (Err(err), Some(counted)) => pane.notify(format!("{err}. {counted}")),
             (Err(err), None) => pane.notify(err),
         }
-        tasks
+        match retry {
+            Some((dialog, job)) => {
+                let asked = self.ask(dialog, Pending::Jobs(vec![job.resumed()]));
+                Task::batch([tasks, asked])
+            }
+            None => tasks,
+        }
     }
 
     fn make_folder(&mut self, side: Side, name: String) -> Task<Message> {

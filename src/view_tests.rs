@@ -980,6 +980,7 @@ fn a_copy_onto_files_that_are_there_offers_choices_and_can_ask_at_each() {
         entries: Local.list(left.path()).unwrap(),
         to: Location::local(right.path().to_owned()),
         existing: Existing::Ask,
+        resume: false,
     };
     std::thread::scope(|scope| {
         let job = scope.spawn(|| ops::run(&Job::Copy(transfer), &tracker));
@@ -1001,4 +1002,29 @@ fn a_copy_onto_files_that_are_there_offers_choices_and_can_ask_at_each() {
         fs::read(right.path().join("a (2).txt")).unwrap(),
         b"new content"
     );
+}
+
+#[test]
+fn a_copy_that_failed_offers_to_go_on_and_one_the_user_stopped_does_not() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    fs::write(left.path().join("a.txt"), b"content").unwrap();
+    let mut app = app(&left, &right);
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::F5);
+    key(&mut app, Named::Enter);
+    assert!(app.job_tracker().is_some());
+
+    let _ = app.update(Message::JobDone(Err("The line dropped".into())));
+    keep(&app, "retry");
+    {
+        let mut ui = screen(&app);
+        assert!(ui.find("It stopped").is_ok());
+        assert!(ui.find("The line dropped").is_ok());
+        assert!(ui.find("Retry").is_ok());
+    }
+    key(&mut app, Named::Enter);
+    assert!(app.job_tracker().is_some(), "the copy runs again");
+
+    let _ = app.update(Message::JobDone(Err(ops::CANCELLED.into())));
+    assert!(screen(&app).find("It stopped").is_err());
 }

@@ -54,6 +54,10 @@ pub struct Transfer {
     pub entries: Vec<Entry>,
     pub to: Location,
     pub existing: Existing,
+    /// The transfer was begun before and stopped. A file at the target that has the
+    /// size of the one that comes and is not older went over then, and is not sent
+    /// again, whatever `existing` says.
+    pub resume: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +73,15 @@ pub enum Job {
 }
 
 impl Job {
+    /// The job to run in place of this one after it stopped half way, where going on
+    /// from there makes sense: for a copy or a move. Deleting begins again as it is.
+    pub fn resumed(mut self) -> Self {
+        if let Self::Copy(transfer) | Self::Move(transfer) = &mut self {
+            transfer.resume = true;
+        }
+        self
+    }
+
     /// What the job did, for the line that reports it: "Copied: 3".
     pub fn verb(&self) -> &'static str {
         match self {
@@ -256,6 +269,7 @@ struct Mover<'a> {
     from: &'a dyn Backend,
     to: &'a dyn Backend,
     same_tree: bool,
+    resume: bool,
     /// In a cell, as an answer "for the rest" changes it while the job runs.
     existing: Cell<Existing>,
     /// The source is removed once it is at the target.
@@ -269,6 +283,7 @@ impl<'a> Mover<'a> {
             from: &*transfer.from.backend,
             to: &*transfer.to.backend,
             same_tree: transfer.from.same_tree(&transfer.to),
+            resume: transfer.resume,
             existing: Cell::new(transfer.existing),
             moving,
             tracker,
@@ -279,7 +294,25 @@ impl<'a> Mover<'a> {
         if let Some(why) = transfer.refusal() {
             return Err(io::Error::other(why));
         }
-        self.entries(&transfer.from.dir, &transfer.entries, &transfer.to.dir)?;
+        if self.resume && self.moving {
+            // What the first run moved is no longer at the source, and is not asked
+            // for again. Below the top the folders are read anew as it is.
+            let left: Names = self
+                .from
+                .list(&transfer.from.dir)?
+                .into_iter()
+                .map(|entry| (entry.name.clone(), entry))
+                .collect();
+            let entries: Vec<Entry> = transfer
+                .entries
+                .iter()
+                .filter(|entry| left.contains_key(&entry.name))
+                .cloned()
+                .collect();
+            self.entries(&transfer.from.dir, &entries, &transfer.to.dir)?;
+        } else {
+            self.entries(&transfer.from.dir, &transfer.entries, &transfer.to.dir)?;
+        }
         Ok(())
     }
 
@@ -314,6 +347,13 @@ impl<'a> Mover<'a> {
         taken: &mut Names,
     ) -> io::Result<Option<Place>> {
         let target = to_dir.join(&entry.name);
+        let newer = matches!(
+            (entry.modified, there.modified),
+            (Some(coming), Some(there)) if coming > there
+        );
+        if self.resume && entry.size == there.size && !newer && !entry.is_link {
+            return Ok(None);
+        }
         let mut existing = self.existing.get();
         if existing == Existing::Ask {
             let answer = self.tracker.ask(Clash {
@@ -326,7 +366,6 @@ impl<'a> Mover<'a> {
             }
             existing = answer.existing;
         }
-        let newer = matches!((entry.modified, there.modified), (Some(coming), Some(there)) if coming > there);
         Ok(match existing {
             Existing::Overwrite => Some(Place::Over(target)),
             Existing::Older if newer => Some(Place::Over(target)),
@@ -691,6 +730,7 @@ mod tests {
             entries,
             to,
             existing,
+            resume: false,
         }
     }
 
@@ -923,6 +963,43 @@ mod tests {
             assert_eq!(job.join().unwrap().unwrap_err().to_string(), CANCELLED);
         });
         assert_eq!(tracker.state().asking, None);
+    }
+
+    #[test]
+    fn a_transfer_that_is_resumed_sends_only_what_did_not_get_over() {
+        let (from, to) = (TestDir::new(), TestDir::new());
+        fs::write(from.path().join("whole.bin"), b"12345678").unwrap();
+        fs::write(from.path().join("part.bin"), b"12345678").unwrap();
+        fs::write(from.path().join("missing.bin"), b"12345678").unwrap();
+        // As a copy that stopped in the second file left it.
+        fs::copy(from.path().join("whole.bin"), to.path().join("whole.bin")).unwrap();
+        fs::write(to.path().join("part.bin"), b"123").unwrap();
+
+        let mut again = transfer(local(from.path()), local(to.path()), Existing::Overwrite);
+        again.entries = Local.list(from.path()).unwrap();
+        let tracker = Tracker::default();
+        run(&Job::Copy(again).resumed(), &tracker).unwrap();
+        let state = tracker.state();
+        assert_eq!((state.done, state.skipped, state.bytes), (2, 1, 16));
+        assert_eq!(text(to.path().join("part.bin")), "12345678");
+        assert_eq!(text(to.path().join("missing.bin")), "12345678");
+    }
+
+    #[test]
+    fn a_move_that_is_resumed_leaves_out_what_is_gone_from_the_source() {
+        let (from, to) = (TestDir::new(), TestDir::new());
+        fs::write(from.path().join("a.txt"), b"alpha").unwrap();
+        fs::write(from.path().join("b.txt"), b"beta").unwrap();
+        let mut again = transfer(local(from.path()), elsewhere(to.path()), Existing::Skip);
+        again.entries = Local.list(from.path()).unwrap();
+        // As the first run left it: `a.txt` went over, and then the line dropped.
+        fs::rename(from.path().join("a.txt"), to.path().join("a.txt")).unwrap();
+
+        let tracker = Tracker::default();
+        run(&Job::Move(again).resumed(), &tracker).unwrap();
+        assert_eq!(tracker.state().done, 1);
+        assert_eq!(text(to.path().join("b.txt")), "beta");
+        assert_eq!(fs::read_dir(from.path()).unwrap().count(), 0);
     }
 
     #[test]

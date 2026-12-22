@@ -22,12 +22,15 @@ pub enum Message {
     /// The copy with that id is through, or stopped.
     Ended(u64, Result<(), String>),
     Cancel(u64),
+    /// Runs the copy that stopped once more, going on from where it stopped.
+    Retry(u64),
     /// Takes the copies that are over out of the list.
     Clear,
 }
 
 pub enum Action {
     None,
+    Run(Task<Message>),
     /// A copy ended, so folders on the screen may hold more than they show. With it
     /// comes the start of the next copy.
     Ended {
@@ -53,8 +56,7 @@ struct Queued {
     to: String,
     tracker: Arc<Tracker>,
     stage: Stage,
-    /// Until it starts.
-    transfer: Option<Transfer>,
+    transfer: Transfer,
 }
 
 #[derive(Default)]
@@ -74,7 +76,7 @@ impl Queue {
             to: transfer.to.title(),
             tracker: Arc::new(Tracker::default()),
             stage: Stage::Waiting,
-            transfer: Some(transfer),
+            transfer,
         });
         self.start_next()
     }
@@ -121,6 +123,16 @@ impl Queue {
                 }
                 Action::None
             }
+            Message::Retry(id) => {
+                let stopped =
+                    |job: &&mut Queued| job.id == id && matches!(job.stage, Stage::Stopped(_));
+                if let Some(job) = self.jobs.iter_mut().find(stopped) {
+                    job.transfer.resume = true;
+                    job.tracker = Arc::new(Tracker::default());
+                    job.stage = Stage::Waiting;
+                }
+                Action::Run(self.start_next())
+            }
             Message::Clear => {
                 self.jobs.retain(|job| !job.is_over());
                 Action::None
@@ -136,9 +148,7 @@ impl Queue {
         let Some(next) = self.jobs.iter_mut().find(waiting) else {
             return Task::none();
         };
-        let Some(transfer) = next.transfer.take() else {
-            return Task::none();
-        };
+        let transfer = next.transfer.clone();
         next.stage = Stage::Running;
         let (id, tracker) = (next.id, Arc::clone(&next.tracker));
         let job = Job::Copy(transfer);
@@ -159,10 +169,7 @@ impl Queued {
 
     fn cancel(&mut self) {
         match self.stage {
-            Stage::Waiting => {
-                self.transfer = None;
-                self.stage = Stage::Stopped(CANCELLED.to_owned());
-            }
+            Stage::Waiting => self.stage = Stage::Stopped(CANCELLED.to_owned()),
             // It says so itself when it has stopped.
             Stage::Running => self.tracker.cancel(),
             Stage::Done | Stage::Stopped(_) => {}
@@ -248,12 +255,17 @@ impl Queued {
         .spacing(10)
         .align_y(Vertical::Center)
         .height(24);
-        if !self.is_over() {
+        let action = match self.stage {
+            Stage::Waiting | Stage::Running => Some(("Cancel", Message::Cancel(self.id))),
+            Stage::Stopped(_) => Some(("Retry", Message::Retry(self.id))),
+            Stage::Done => None,
+        };
+        if let Some((label, message)) = action {
             last = last.push(here(
-                button(text("Cancel").size(12))
+                button(text(label).size(12))
                     .padding([3.0, 10.0])
                     .style(theme::other_button)
-                    .on_press(Message::Cancel(self.id)),
+                    .on_press(message),
             ));
         }
         container(
@@ -301,6 +313,7 @@ mod tests {
             from,
             to: Location::local(to.path().to_owned()),
             existing: Existing::Skip,
+            resume: false,
         }
     }
 
@@ -336,6 +349,32 @@ mod tests {
 
         let _ = queue.update(Message::Clear);
         assert!(queue.jobs.is_empty());
+    }
+
+    #[test]
+    fn a_copy_that_stopped_can_be_run_again_from_where_it_stopped() {
+        let (from, to) = (TestDir::new(), TestDir::new());
+        let mut queue = Queue::default();
+        let _ = queue.add("a".into(), copy_of("a", &from, &to));
+        let _ = queue.add("b".into(), copy_of("b", &from, &to));
+        let _ = queue.update(Message::Retry(1));
+        assert_eq!(stages(&queue), ["running", "waiting"], "it has not stopped");
+
+        let _ = queue.update(Message::Ended(1, Err("The line dropped".into())));
+        assert_eq!(stages(&queue), ["stopped", "running"]);
+        let before = Arc::clone(&queue.jobs[0].tracker);
+        // It waits its turn behind the copy that runs.
+        let _ = queue.update(Message::Retry(1));
+        assert_eq!(stages(&queue), ["waiting", "running"]);
+        assert!(queue.jobs[0].transfer.resume);
+        assert!(
+            !Arc::ptr_eq(&before, &queue.jobs[0].tracker),
+            "counted anew"
+        );
+        assert!(!queue.has_failed());
+
+        let _ = queue.update(Message::Ended(2, Ok(())));
+        assert_eq!(stages(&queue), ["running", "done"]);
     }
 
     #[test]

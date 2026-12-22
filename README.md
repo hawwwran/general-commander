@@ -56,6 +56,11 @@ comes, keep both (the new one as `name (2).txt`), skip them, or ask at each file
 at a file, the answer can be given for all that follow. Folders of the same name are
 merged. A copy in the background has nobody to ask, so it offers the other four.
 
+A copy or a move that fails half way, as when a server drops the line, offers to try
+again, and a copy that stopped in the queue has a Retry button. Either goes on from
+where it stopped: a file that is at the target with the size of the one that comes, and
+not older than it, went over the first time and is not sent again.
+
 ## FTP
 
 Ctrl+F asks for a server: `ftp.example.org`, `user@ftp.example.org`, with `:port`, or a
