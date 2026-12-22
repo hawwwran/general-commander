@@ -20,6 +20,8 @@ follows the desktop's light or dark setting.
 | Ctrl+L, a click on the path | Type the path of the folder to show; Enter goes there, Escape leaves it |
 | F3 | View the file: text, raw characters or hex (1, 2, 3 switch) |
 | F4 | Edit the file in an editor outside the app |
+| F2 | Copy to the other pane in the background |
+| Shift+F2 | Show the window of the copies in the background |
 | F5 | Copy to the other pane |
 | F6 | Move to the other pane |
 | Shift+F6 | Rename |
@@ -30,6 +32,12 @@ follows the desktop's light or dark setting.
 | Ctrl+T | A new tab on the same folder |
 | Ctrl+W | Close the tab |
 | Ctrl+Tab, Ctrl+Shift+Tab | The next tab, the one before |
+
+F2 copies like F5, but in the background. The copy joins a queue that a window of its
+own lists: one copy runs at a time, each with a bar for how far it is, and Cancel stops
+one. The panes stay free meanwhile; a copy to or from a server logs in once more for
+itself. Closing the window of the panes while copies run leaves the queue's window up
+until they are through, and closing both stops them.
 
 ## FTP
 

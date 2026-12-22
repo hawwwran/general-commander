@@ -58,6 +58,12 @@ pub trait Backend: Send + Sync + fmt::Debug {
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
 
+    /// The same place through a connection of its own, for work that is to go on beside
+    /// what the panes ask for. None for a backend that does both at once as it is.
+    fn apart(&self) -> Option<Arc<dyn Backend>> {
+        None
+    }
+
     /// Whether [`Backend::trash`] can take files, from where the user can get them back.
     fn has_trash(&self) -> bool {
         false
@@ -127,6 +133,14 @@ impl Location {
             }
         }
         Some(self.at(dir))
+    }
+
+    /// The directory through a connection of its own: see [`Backend::apart`].
+    pub fn apart(&self) -> Self {
+        Self {
+            backend: (self.backend.apart()).unwrap_or_else(|| Arc::clone(&self.backend)),
+            dir: self.dir.clone(),
+        }
     }
 
     pub fn same_tree(&self, other: &Self) -> bool {

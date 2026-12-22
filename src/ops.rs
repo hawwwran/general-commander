@@ -91,7 +91,12 @@ pub struct State {
     pub done: u64,
     pub skipped: u64,
     pub bytes: u64,
+    /// The bytes the job has to move, once [`measure`] has added them up.
+    pub total: Option<u64>,
 }
+
+/// What a job the user stopped says in place of an error.
+pub const CANCELLED: &str = "Cancelled";
 
 #[derive(Debug, Default)]
 pub struct Tracker {
@@ -115,7 +120,7 @@ impl Tracker {
 
     fn check(&self) -> io::Result<()> {
         if self.cancelled.load(Ordering::Relaxed) {
-            Err(io::Error::other("Cancelled"))
+            Err(io::Error::other(CANCELLED))
         } else {
             Ok(())
         }
@@ -140,6 +145,38 @@ impl Tracker {
     fn skip(&self) {
         self.locked().skipped += 1;
     }
+}
+
+/// Adds up what a copy or a move has to carry and tells the tracker, for a job whose
+/// progress is shown as a part of the whole. It reads every folder the job will read
+/// again, so it is for a job nobody waits in front of. Blocks.
+pub fn measure(job: &Job, tracker: &Tracker) -> io::Result<()> {
+    let (Job::Copy(transfer) | Job::Move(transfer)) = job else {
+        return Ok(());
+    };
+    let total = size(
+        &*transfer.from.backend,
+        &transfer.from.dir,
+        &transfer.entries,
+        tracker,
+    )?;
+    tracker.locked().total = Some(total);
+    Ok(())
+}
+
+/// A link counts for nothing: it goes over as a link, or its target's size is not known.
+fn size(from: &dyn Backend, dir: &Path, entries: &[Entry], tracker: &Tracker) -> io::Result<u64> {
+    let mut bytes = 0;
+    for entry in entries.iter().filter(|entry| !entry.is_link) {
+        if entry.is_dir {
+            tracker.check()?;
+            let inside = dir.join(&entry.name);
+            bytes += size(from, &inside, &from.list(&inside)?, tracker)?;
+        } else {
+            bytes += entry.size;
+        }
+    }
+    Ok(bytes)
 }
 
 /// Blocks until the job is through.
@@ -525,6 +562,33 @@ mod tests {
         assert_eq!(text(back.path().join("a.txt")), "alpha");
         assert_eq!(text(back.path().join("sub/b.txt")), "beta");
         assert!(there.backend.list(&there.dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_copy_is_measured_as_the_bytes_it_then_moves() {
+        let (from, to) = (TestDir::new(), TestDir::new());
+        fs::create_dir_all(from.path().join("sub/deep")).unwrap();
+        fs::write(from.path().join("a.txt"), "alpha").unwrap();
+        fs::write(from.path().join("sub/b.txt"), "be").unwrap();
+        fs::write(from.path().join("sub/deep/c.txt"), "gamma, longer").unwrap();
+        symlink("a.txt", from.path().join("link")).unwrap();
+
+        let tracker = Tracker::default();
+        let job = Job::Copy(transfer(
+            local(from.path()),
+            local(to.path()),
+            Existing::Skip,
+        ));
+        assert_eq!(tracker.state().total, None);
+        measure(&job, &tracker).unwrap();
+        assert_eq!(tracker.state().total, Some(20));
+        run(&job, &tracker).unwrap();
+        assert_eq!(tracker.state().bytes, 20);
+
+        let stopped = Tracker::default();
+        stopped.cancel();
+        assert!(measure(&job, &stopped).is_err());
+        assert_eq!(stopped.state().total, None);
     }
 
     #[test]

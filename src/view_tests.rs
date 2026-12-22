@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use iced::Size;
 use iced::keyboard::{Key, Modifiers, key::Named};
+use iced::window;
 use iced_test::Simulator;
 
 use crate::app::{App, Message, Side};
@@ -14,6 +15,7 @@ use crate::dialog;
 use crate::fs::ftp::{Failure, Ftp, Security, fake::FakeServer};
 use crate::fs::{Backend, Location, local::Local};
 use crate::pane;
+use crate::queue;
 use crate::testdir::TestDir;
 use crate::trust::Trust;
 
@@ -36,17 +38,31 @@ fn app(left: &TestDir, right: &TestDir) -> App {
     app
 }
 
+/// A key pressed in the window with the panes: any window that is not the queue's.
+fn press(app: &mut App, key: Key, modifiers: Modifiers) {
+    let _ = app.update(Message::Key(window::Id::unique(), key, modifiers));
+}
+
 fn key(app: &mut App, named: Named) {
-    let _ = app.update(Message::Key(Key::Named(named), Modifiers::empty()));
+    press(app, Key::Named(named), Modifiers::empty());
 }
 
 fn screen(app: &App) -> Simulator<'_, Message> {
     Simulator::with_size(crate::settings(), WINDOW, app.view())
 }
 
+/// The window of the copies in the background.
+fn queue_screen(app: &App) -> Simulator<'_, Message> {
+    Simulator::with_size(crate::settings(), Size::new(560.0, 300.0), app.queue_view())
+}
+
 /// Writes the screen as `<name>.png` and `<name>-dark.png` into
 /// `$GENERAL_COMMANDER_SNAPSHOTS`, when that is set.
 fn keep(app: &App, name: &str) {
+    keep_of(|| screen(app), name);
+}
+
+fn keep_of<'a>(screen: impl Fn() -> Simulator<'a, Message>, name: &str) {
     let Some(dir) = std::env::var_os("GENERAL_COMMANDER_SNAPSHOTS") else {
         return;
     };
@@ -59,7 +75,7 @@ fn keep(app: &App, name: &str) {
         // Iced adds the renderer to the name, and compares with a file that is there
         // in place of writing a new one.
         let _ = fs::remove_file(path.with_file_name(format!("{name}-tiny-skia.png")));
-        screen(app)
+        screen()
             .snapshot(&theme)
             .unwrap()
             .matches_image(path)
@@ -151,7 +167,7 @@ fn delete_names_the_trash_or_warns_that_it_is_for_good() {
     assert!(screen(&app).find("Move \"a.txt\" to the trash?").is_ok());
     key(&mut app, Named::Escape);
 
-    let _ = app.update(Message::Key(Key::Named(Named::Delete), Modifiers::SHIFT));
+    press(&mut app, Key::Named(Named::Delete), Modifiers::SHIFT);
     keep(&app, "delete-for-good");
     assert!(screen(&app).find("Delete \"a.txt\" for good?").is_ok());
     assert!(screen(&app).find("This cannot be undone.").is_ok());
@@ -201,7 +217,7 @@ fn rename_refuses_a_name_that_is_taken() {
 
     let mut app = app(&left, &right);
     key(&mut app, Named::ArrowDown);
-    let _ = app.update(Message::Key(Key::Named(Named::F6), Modifiers::SHIFT));
+    press(&mut app, Key::Named(Named::F6), Modifiers::SHIFT);
     keep(&app, "rename");
     assert!(screen(&app).find("New name").is_ok());
     let _ = app.update(Message::Dialog(crate::dialog::Message::Typed(
@@ -234,7 +250,7 @@ fn f3_shows_the_file_and_escape_brings_the_panes_back() {
         assert!(ui.find("F5").is_err());
     }
 
-    let _ = app.update(Message::Key(Key::Character("3".into()), Modifiers::empty()));
+    press(&mut app, Key::Character("3".into()), Modifiers::empty());
     app.viewer().unwrap().settle();
     keep(&app, "viewer-hex");
     assert!(
@@ -249,10 +265,7 @@ fn f3_shows_the_file_and_escape_brings_the_panes_back() {
 }
 
 fn ctrl(app: &mut App, character: &str) {
-    let _ = app.update(Message::Key(
-        Key::Character(character.into()),
-        Modifiers::CTRL,
-    ));
+    press(app, Key::Character(character.into()), Modifiers::CTRL);
 }
 
 fn dialog(app: &mut App, message: dialog::Message) {
@@ -532,7 +545,7 @@ fn ctrl_t_opens_a_tab_and_ctrl_w_closes_it() {
     }
 
     // Back on the first tab, which is still in the folder.
-    let _ = app.update(Message::Key(Key::Named(Named::Tab), Modifiers::CTRL));
+    press(&mut app, Key::Named(Named::Tab), Modifiers::CTRL);
     assert!(screen(&app).find(photos.display().to_string()).is_ok());
 
     ctrl(&mut app, "w");
@@ -693,4 +706,64 @@ fn the_window_comes_back_with_the_tabs_it_had() {
             .is_ok(),
         "and it is the one shown"
     );
+}
+
+#[test]
+fn f2_queues_a_copy_that_its_own_window_lists() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    fs::write(left.path().join("big.iso"), vec![b'x'; 4096]).unwrap();
+    fs::write(left.path().join("notes.txt"), b"notes").unwrap();
+    let mut app = app(&left, &right);
+    assert_eq!(app.queue_window(), None);
+
+    for _ in 0..2 {
+        key(&mut app, Named::ArrowDown);
+        key(&mut app, Named::F2);
+        assert!(screen(&app).find("Copy in the background").is_ok());
+        key(&mut app, Named::Enter);
+        assert!(screen(&app).find("Queued").is_ok());
+    }
+    let window = app.queue_window().expect("the queue's window was opened");
+    {
+        let mut ui = queue_screen(&app);
+        assert!(ui.find("0 of 2 finished").is_ok());
+        assert!(ui.find("Copy \"big.iso\"").is_ok());
+        assert!(ui.find("Copy \"notes.txt\"").is_ok());
+        assert!(ui.find("Waiting").is_ok(), "the second waits for the first");
+    }
+
+    let _ = app.update(Message::Queue(queue::Message::Ended(1, Ok(()))));
+    keep_of(|| queue_screen(&app), "queue");
+    {
+        let mut ui = queue_screen(&app);
+        assert!(ui.find("1 of 2 finished").is_ok());
+        assert!(ui.find("Done").is_ok());
+        assert!(ui.find("Waiting").is_err(), "the second has started");
+    }
+    let ended = queue::Message::Ended(2, Err("No space left on device".into()));
+    let _ = app.update(Message::Queue(ended));
+    assert!(
+        queue_screen(&app)
+            .find("No space left on device. Copied: 0, 0 bytes")
+            .is_ok()
+    );
+
+    // A key in the queue's window is not one for the files.
+    let delete = Key::Named(Named::Delete);
+    let _ = app.update(Message::Key(window, delete.clone(), Modifiers::SHIFT));
+    let asked = |app: &App| screen(app).find("This cannot be undone.").is_ok();
+    assert!(!asked(&app), "no dialog came up");
+    press(&mut app, delete, Modifiers::SHIFT);
+    assert!(
+        asked(&app),
+        "as it does for the key in the window of the panes"
+    );
+    key(&mut app, Named::Escape);
+
+    let _ = app.update(Message::Queue(queue::Message::Clear));
+    assert!(queue_screen(&app).find("Nothing is queued").is_ok());
+    let _ = app.update(Message::WindowClosed(window));
+    assert_eq!(app.queue_window(), None);
+    press(&mut app, Key::Named(Named::F2), Modifiers::SHIFT);
+    assert!(app.queue_window().is_some(), "Shift+F2 brings it back");
 }

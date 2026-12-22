@@ -25,6 +25,7 @@ use crate::launcher;
 use crate::netrc::Netrc;
 use crate::ops::{self, Existing, Job, Tracker, Transfer};
 use crate::pane::{self, Motion};
+use crate::queue::{self, Queue};
 use crate::scratch;
 use crate::session::{self, Session};
 use crate::tabs::{self, Tabs};
@@ -42,7 +43,8 @@ const TICK: Duration = Duration::from_millis(150);
 const EDITS_TICK: Duration = Duration::from_secs(1);
 
 /// The bar under the panes: what its buttons say and the key each one stands for.
-const BAR: [(&str, &str, Named); 6] = [
+const BAR: [(&str, &str, Named); 7] = [
+    ("F2", "Queue", Named::F2),
     ("F3", "View", Named::F3),
     ("F4", "Edit", Named::F4),
     ("F5", "Copy", Named::F5),
@@ -82,11 +84,16 @@ impl Side {
 #[derive(Debug, Clone)]
 pub enum Message {
     Pane(Side, tabs::Message),
-    Key(Key, Modifiers),
+    /// A key pressed in that window.
+    Key(window::Id, Key, Modifiers),
     /// A click on the bar, which stands for the key.
     Bar(Key, Modifiers),
     WindowOpened(window::Id),
+    WindowResized(window::Id, Size),
+    WindowClosed(window::Id),
+    /// The size of the window with the panes.
     Resized(Size),
+    Queue(queue::Message),
     Launched(Side, Result<(), String>),
     Dialog(dialog::Message),
     Viewer(viewer::Message),
@@ -118,10 +125,22 @@ enum Modal {
     Viewing(Box<Viewer>),
 }
 
+/// What F2, F5 and F6 do with what is marked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Carry {
+    Copy,
+    Move,
+    /// A copy that goes on behind the window.
+    Queue,
+}
+
 /// What the answer to a dialog sets off.
 enum Pending {
     /// A job for each button that does not cancel.
     Jobs(Vec<Job>),
+    /// A copy for the queue for each button that does not cancel, with what it copies
+    /// in a few words.
+    Queue(String, Vec<Transfer>),
     NewFolder(Side),
     Rename(Side, OsString),
     /// The server to connect the pane to, with the logins `.netrc` knows.
@@ -185,6 +204,11 @@ pub struct App {
     trust: Trust,
     session: session::Store,
     edits: Edits,
+    queue: Queue,
+    /// The window with the panes; none in a test, and once it is closed while the
+    /// queue still copies.
+    main_window: Option<window::Id>,
+    queue_window: Option<window::Id>,
     #[cfg(feature = "tasket")]
     probe: tasket_probe::Probe,
 }
@@ -196,7 +220,9 @@ impl App {
         let (mut app, tasks) = Self::starting(session::Store::of_user());
         app.netrc = Netrc::path();
         app.trust = Trust::of_user();
-        (app, tasks)
+        let (window, opened) = window::open(window_settings(Size::new(1100.0, 700.0)));
+        app.main_window = Some(window);
+        (app, Task::batch([tasks, opened.discard()]))
     }
 
     /// Without the user's `.netrc` and trusted certificates.
@@ -264,6 +290,9 @@ impl App {
             trust: Trust::nowhere(),
             session: session::Store::nowhere(),
             edits: Edits::default(),
+            queue: Queue::default(),
+            main_window: None,
+            queue_window: None,
             #[cfg(feature = "tasket")]
             probe: tasket_probe::Probe::new(),
         }
@@ -277,6 +306,18 @@ impl App {
         }
     }
 
+    pub fn theme_of(&self, _window: window::Id) -> iced::Theme {
+        self.theme()
+    }
+
+    pub fn title(&self, window: window::Id) -> String {
+        if self.queue_window == Some(window) {
+            "Queue - General Commander".to_owned()
+        } else {
+            "General Commander".to_owned()
+        }
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             event::listen_with(key_pressed),
@@ -284,9 +325,10 @@ impl App {
             // The size at boot can be asked for before the window exists, and not every
             // desktop sends a resize when it opens.
             window::open_events().map(Message::WindowOpened),
-            window::resize_events().map(|(_, size)| Message::Resized(size)),
+            window::resize_events().map(|(window, size)| Message::WindowResized(window, size)),
+            window::close_events().map(Message::WindowClosed),
         ];
-        if matches!(self.modal, Some(Modal::Working(_))) {
+        if matches!(self.modal, Some(Modal::Working(_))) || self.queue.is_busy() {
             subscriptions.push(iced::time::every(TICK).map(|_| Message::Tick));
         }
         if !self.edits.is_empty() {
@@ -319,13 +361,47 @@ impl App {
                 }
                 self.tabs(side, message)
             }
-            Message::Key(key, modifiers) => self.key(&key, modifiers),
+            Message::Key(window, key, modifiers) => {
+                if self.queue_window != Some(window) {
+                    self.key(&key, modifiers)
+                } else if matches!(key, Key::Named(Named::Escape)) {
+                    window::close(window)
+                } else {
+                    Task::none()
+                }
+            }
             Message::Bar(key, modifiers) => {
                 self.drop_path_edits();
                 self.key(&key, modifiers)
             }
-            Message::WindowOpened(id) => window::size(id).map(Message::Resized),
-            Message::Resized(size) => {
+            Message::WindowOpened(window) | Message::WindowResized(window, _)
+                if self.queue_window == Some(window) =>
+            {
+                Task::none()
+            }
+            Message::WindowOpened(window) => window::size(window).map(Message::Resized),
+            Message::WindowClosed(window) => self.window_closed(window),
+            Message::Queue(message) => match self.queue.update(message) {
+                queue::Action::None => Task::none(),
+                queue::Action::Ended { next, stopped } => {
+                    let reread = |side: Side| move |message| Message::Pane(side, message);
+                    // A copy that did not get through brings the queue's window
+                    // back, unless the user has left the app.
+                    let shown = if stopped && self.main_window.is_some() {
+                        self.show_queue()
+                    } else {
+                        Task::none()
+                    };
+                    Task::batch([
+                        next.map(Message::Queue),
+                        self.panes[0].reread().map(reread(Side::Left)),
+                        self.panes[1].reread().map(reread(Side::Right)),
+                        shown,
+                        self.exit_when_left(),
+                    ])
+                }
+            },
+            Message::WindowResized(_, size) | Message::Resized(size) => {
                 self.window_height = size.height;
                 let side = Size::new((size.width - 3.0 * MARGIN) / 2.0, size.height - BAR_HEIGHT);
                 for tabs in &mut self.panes {
@@ -440,11 +516,13 @@ impl App {
                 self.active = self.active.other();
                 return Task::none();
             }
+            Key::Named(Named::F2) if modifiers.shift() => return self.show_queue(),
+            Key::Named(Named::F2) => return self.ask_transfer(Carry::Queue),
             Key::Named(Named::F3) => return self.view_file(),
             Key::Named(Named::F4) => return self.edit_file(),
-            Key::Named(Named::F5) => return self.ask_transfer(false),
+            Key::Named(Named::F5) => return self.ask_transfer(Carry::Copy),
             Key::Named(Named::F6) if modifiers.shift() => return self.ask_rename(),
-            Key::Named(Named::F6) => return self.ask_transfer(true),
+            Key::Named(Named::F6) => return self.ask_transfer(Carry::Move),
             Key::Named(Named::F7) => return self.ask_new_folder(),
             Key::Named(Named::F8 | Named::Delete) => return self.ask_delete(modifiers.shift()),
             Key::Named(Named::ArrowUp) => pane::Message::Move(Motion::Up),
@@ -655,6 +733,11 @@ impl App {
     }
 
     #[cfg(test)]
+    pub fn queue_window(&self) -> Option<window::Id> {
+        self.queue_window
+    }
+
+    #[cfg(test)]
     pub fn viewer(&mut self) -> Option<&mut Viewer> {
         match &mut self.modal {
             Some(Modal::Viewing(viewer)) => Some(viewer),
@@ -676,14 +759,15 @@ impl App {
         opened
     }
 
-    /// F5 and F6: what is marked in the active pane goes to the other pane's folder.
-    fn ask_transfer(&mut self, moving: bool) -> Task<Message> {
+    /// F2, F5 and F6: what is marked in the active pane goes to the other pane's folder.
+    fn ask_transfer(&mut self, carry: Carry) -> Task<Message> {
         let from = self.panes[self.active.index()].current();
         let to = self.panes[self.active.other().index()].current();
         let entries = from.marked();
         if entries.is_empty() {
             return Task::none();
         }
+        let moving = carry == Carry::Move;
         let verb = if moving { "Move" } else { "Copy" };
         let clashes = to.count_held(&entries);
         let mut lines = vec![
@@ -709,11 +793,15 @@ impl App {
                 .notify(why.to_owned());
             return Task::none();
         }
-        let (dialog, jobs) = if clashes == 0 {
+        let title = match carry {
+            Carry::Queue => "Copy in the background",
+            Carry::Copy | Carry::Move => verb,
+        };
+        let (dialog, answers) = if clashes == 0 {
             // Nothing of that name is there now. Should something turn up before the
             // job gets to it, it is left alone.
-            let dialog = Dialog::confirm(verb, lines, &[verb], 0);
-            (dialog, vec![job(Existing::Skip)])
+            let dialog = Dialog::confirm(title, lines, &[verb], 0);
+            (dialog, vec![Existing::Skip])
         } else {
             lines.push(match (entries.len(), clashes) {
                 (1, _) => "It is there already.".to_owned(),
@@ -721,10 +809,72 @@ impl App {
                 _ => format!("{clashes} of them are there already."),
             });
             // Enter is on the answer that loses nothing.
-            let dialog = Dialog::confirm(verb, lines, &["Overwrite", "Skip existing"], 1);
-            (dialog, vec![job(Existing::Overwrite), job(Existing::Skip)])
+            let dialog = Dialog::confirm(title, lines, &["Overwrite", "Skip existing"], 1);
+            (dialog, vec![Existing::Overwrite, Existing::Skip])
         };
-        self.ask(dialog, Pending::Jobs(jobs))
+        let pending = match carry {
+            Carry::Queue => {
+                let transfers = answers.into_iter().map(transfer).collect();
+                Pending::Queue(described(&entries), transfers)
+            }
+            Carry::Copy | Carry::Move => Pending::Jobs(answers.into_iter().map(job).collect()),
+        };
+        self.ask(dialog, pending)
+    }
+
+    /// The copy goes to the end of the queue, through connections of its own, so that
+    /// the panes can go on asking their servers meanwhile.
+    fn enqueue(&mut self, what: String, transfer: Transfer) -> Task<Message> {
+        let transfer = Transfer {
+            from: transfer.from.apart(),
+            to: transfer.to.apart(),
+            ..transfer
+        };
+        let pane = self.panes[self.active.index()].current_mut();
+        pane.clear_selection();
+        pane.inform("Queued".to_owned());
+        let started = self.queue.add(what, transfer).map(Message::Queue);
+        Task::batch([started, self.show_queue()])
+    }
+
+    /// Opens the queue's window, unless it is open.
+    fn show_queue(&mut self) -> Task<Message> {
+        if self.queue_window.is_some() {
+            return Task::none();
+        }
+        let (window, opened) = window::open(window_settings(Size::new(560.0, 420.0)));
+        self.queue_window = Some(window);
+        // The keys stay with the panes, where the desktop lets a window ask for that.
+        match self.main_window {
+            Some(main) => opened.then(move |_| window::gain_focus(main)),
+            None => opened.discard(),
+        }
+    }
+
+    fn window_closed(&mut self, window: window::Id) -> Task<Message> {
+        if self.queue_window == Some(window) {
+            self.queue_window = None;
+        } else if self.main_window == Some(window) {
+            self.main_window = None;
+        }
+        if self.main_window.is_none() && self.queue_window.is_none() {
+            // Nobody is left to watch the copies: the one that runs stops where it
+            // is, tidily, and the app ends when it has.
+            self.queue.cancel_all();
+        }
+        self.exit_when_left()
+    }
+
+    /// With the window of the panes closed, the queue's window keeps the app up until
+    /// the copies are through, and after that for as long as it has a failed copy to
+    /// show: closing it is then how the user says they have seen it.
+    fn exit_when_left(&self) -> Task<Message> {
+        let to_show = self.queue_window.is_some() && self.queue.has_failed();
+        if self.main_window.is_none() && !self.queue.is_busy() && !to_show {
+            iced::exit()
+        } else {
+            Task::none()
+        }
     }
 
     /// F8 and Delete put what is marked into the trash, where the location has one. With
@@ -903,6 +1053,10 @@ impl App {
                 Some(job) => self.start(job),
                 None => Task::none(),
             },
+            Pending::Queue(what, transfers) => match transfers.into_iter().nth(button) {
+                Some(transfer) => self.enqueue(what, transfer),
+                None => Task::none(),
+            },
             Pending::NewFolder(side) => self.make_folder(side, input.unwrap_or_default()),
             Pending::Rename(side, from) => self.rename(side, from, input.unwrap_or_default()),
             Pending::Connect(side, netrc) => {
@@ -1013,6 +1167,19 @@ impl App {
 
 #[cfg_attr(feature = "tasket", tasket_probe_macros::locate)]
 impl App {
+    pub fn view_of(&self, window: window::Id) -> Element<'_, Message> {
+        if self.queue_window == Some(window) {
+            self.queue_view()
+        } else {
+            self.view()
+        }
+    }
+
+    /// What the queue's window shows.
+    pub fn queue_view(&self) -> Element<'_, Message> {
+        self.queue.view().map(Message::Queue)
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
         let pane = |side: Side| {
             self.panes[side.index()]
@@ -1123,13 +1290,14 @@ fn bar<'a>() -> Element<'a, Message> {
             let keycap = container(text(name).size(11))
                 .padding([1.0, 5.0])
                 .style(theme::keycap);
-            let label = row![keycap, text(does).size(13)]
-                .spacing(6)
+            // In one line: a name broken in two would push the bar out of its height.
+            let label = row![keycap, plain(does).size(13)]
+                .spacing(5)
                 .align_y(Vertical::Center);
             here(
                 button(label)
                     .style(theme::quiet_button)
-                    .padding([5.0, 8.0])
+                    .padding([5.0, 6.0])
                     .on_press(Message::Bar(key, modifiers)),
             )
         }))
@@ -1180,7 +1348,18 @@ fn entry_name(typed: &str) -> Result<OsString, &'static str> {
 /// must not open a file a dozen times. Keys a widget took for itself, as a field does
 /// with what is typed into it, are not the panes'. Escape is the exception: a field
 /// takes it to let go of the keys, and the dialog around it must close all the same.
-fn key_pressed(event: Event, status: event::Status, _window: window::Id) -> Option<Message> {
+fn window_settings(size: Size) -> window::Settings {
+    window::Settings {
+        size,
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: crate::APP_ID.to_owned(),
+            ..Default::default()
+        },
+        ..window::Settings::default()
+    }
+}
+
+fn key_pressed(event: Event, status: event::Status, window: window::Id) -> Option<Message> {
     let Event::Keyboard(keyboard::Event::KeyPressed {
         key,
         physical_key,
@@ -1209,7 +1388,7 @@ fn key_pressed(event: Event, status: event::Status, _window: window::Id) -> Opti
             Named::ArrowUp | Named::ArrowDown | Named::PageUp | Named::PageDown | Named::Insert
         )
     );
-    (!repeat || moves).then_some(Message::Key(key, modifiers))
+    (!repeat || moves).then_some(Message::Key(window, key, modifiers))
 }
 
 #[cfg(test)]

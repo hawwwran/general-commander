@@ -199,6 +199,12 @@ impl Tabs {
         from_pane(tab.id, tab.pane.refresh(focus))
     }
 
+    /// See [`Pane::reread`].
+    pub fn reread(&mut self) -> Task<Message> {
+        let tab = &mut self.tabs[self.shown];
+        from_pane(tab.id, tab.pane.reread())
+    }
+
     /// The tab shown goes to the server, and remembers where it was on the local disk.
     pub fn connect(&mut self, server: Location) -> Task<Message> {
         let tab = &mut self.tabs[self.shown];

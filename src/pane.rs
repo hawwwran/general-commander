@@ -289,6 +289,15 @@ impl Pane {
         self.go(self.location.clone(), focus, true)
     }
 
+    /// Reads again what the pane shows, or what it is on its way to: for a change that
+    /// comes while the user works on, whose step to another folder must not be lost.
+    pub fn reread(&mut self) -> Task<Message> {
+        match self.heading.take() {
+            Some(heading) => self.go(heading.location, heading.focus, heading.reload),
+            None => self.refresh(None),
+        }
+    }
+
     /// The height the pane has to draw in, which decides how many rows fit.
     pub fn set_height(&mut self, height: f32) {
         let list = height - AROUND_LIST;

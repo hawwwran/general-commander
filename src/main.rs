@@ -12,6 +12,7 @@ mod launcher;
 mod netrc;
 mod ops;
 mod pane;
+mod queue;
 mod scratch;
 mod scrollbar;
 mod session;
@@ -25,8 +26,6 @@ mod ui;
 #[cfg(test)]
 mod view_tests;
 mod viewer;
-
-use iced::window;
 
 use crate::app::App;
 
@@ -47,18 +46,13 @@ fn settings() -> iced::Settings {
 }
 
 fn run() -> iced::Result {
-    iced::application(App::boot, App::update, App::view)
-        .title("General Commander")
+    // A daemon, as Iced calls an app of more than one window: the copies in the
+    // background have a window of their own. The app opens its windows itself, and
+    // ends itself when the last one is closed.
+    iced::daemon(App::boot, App::update, App::view_of)
+        .title(App::title)
         .settings(settings())
-        .theme(App::theme)
+        .theme(App::theme_of)
         .subscription(App::subscription)
-        .window(window::Settings {
-            size: iced::Size::new(1100.0, 700.0),
-            platform_specific: window::settings::PlatformSpecific {
-                application_id: APP_ID.to_owned(),
-                ..Default::default()
-            },
-            ..window::Settings::default()
-        })
         .run()
 }

@@ -285,6 +285,7 @@ fn other(err: FtpError) -> Failure {
 }
 
 /// How the connections of one backend are encrypted.
+#[derive(Clone)]
 struct Tls {
     config: Arc<ClientConfig>,
     check: Arc<Check>,
@@ -559,6 +560,16 @@ fn unix_link(line: &str) -> String {
 }
 
 impl Backend for Ftp {
+    /// Logged in when it is first asked for something, as the same user and with the
+    /// same certificates trusted.
+    fn apart(&self) -> Option<Arc<dyn Backend>> {
+        Some(Arc::new(Self {
+            account: self.account.clone(),
+            tls: self.tls.clone(),
+            session: Mutex::new(None),
+        }))
+    }
+
     fn label(&self) -> String {
         let Account {
             host, port, user, ..
@@ -777,6 +788,23 @@ mod tests {
         ftp.remove_file(Path::new("/new/b")).unwrap();
         ftp.remove_dir(Path::new("/new")).unwrap();
         assert!(!server.root().join("new").exists());
+    }
+
+    #[test]
+    fn a_connection_of_its_own_logs_in_when_it_is_first_used() {
+        let server = FakeServer::start();
+        fill(&server);
+        let ftp = server.connect();
+        let apart = ftp.apart().unwrap();
+        assert_eq!(server.logins(), 1);
+        assert_eq!(apart.label(), ftp.label());
+
+        let root = Path::new("/");
+        assert_eq!(
+            names(&apart.list(root).unwrap()),
+            names(&ftp.list(root).unwrap())
+        );
+        assert_eq!(server.logins(), 2);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 use std::sync::LazyLock;
 
 use iced::theme::Palette;
-use iced::widget::{button, container, text_input};
+use iced::widget::{button, container, progress_bar, text, text_input};
 use iced::{Border, Color, Theme, border, color};
 
 const SIDE_RADIUS: f32 = 10.0;
@@ -347,6 +347,23 @@ pub fn dim(theme: &Theme) -> container::Style {
 }
 
 /// Text that says less than what is next to it: sizes, dates, titles of columns.
+/// A line under the one that matters; in the colour of a failure when it tells of one.
+pub fn detail(theme: &Theme, failed: bool) -> text::Style {
+    let colors = colors(theme);
+    text::Style {
+        color: Some(if failed { colors.danger } else { colors.muted }),
+    }
+}
+
+pub fn progress(theme: &Theme) -> progress_bar::Style {
+    let colors = colors(theme);
+    progress_bar::Style {
+        background: colors.line.into(),
+        bar: colors.accent.into(),
+        border: rounded(3.0),
+    }
+}
+
 pub fn muted(theme: &Theme) -> Color {
     colors(theme).muted
 }
