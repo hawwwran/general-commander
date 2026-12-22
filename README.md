@@ -34,6 +34,7 @@ to change, green for a file that can be run, and orange for what is selected.
 | Shift+F2 | Show the window of the copies in the background |
 | F5 | Copy to the other pane |
 | F6 | Move to the other pane |
+| Shift+F4 | New file: asks for a name, makes the file and opens it in the editor. A file of that name that is there is opened as it is |
 | Shift+F6 | Rename |
 | F7 | New folder |
 | F8, Delete | Move to the trash; with Shift, delete for good |

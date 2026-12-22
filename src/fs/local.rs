@@ -59,6 +59,14 @@ impl Backend for Local {
         pump(source, &mut File::create(path)?, progress)
     }
 
+    fn has_file(&self, path: &Path) -> io::Result<bool> {
+        match path.symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     fn make_dir(&self, path: &Path) -> io::Result<()> {
         fs::create_dir(path)
     }

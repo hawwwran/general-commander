@@ -23,6 +23,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use suppaftp::Status;
 use suppaftp::list::{File, ListParser, PosixPexQuery};
 use suppaftp::rustls::client::WebPkiServerVerifier;
 use suppaftp::rustls::client::danger::{
@@ -666,6 +667,22 @@ impl Backend for Ftp {
         })
     }
 
+    /// By `SIZE`, which answers for a file and says 550 where there is none. A server
+    /// that does not know the command gives an error, so that what cannot be told is
+    /// not taken for "not there".
+    fn has_file(&self, path: &Path) -> io::Result<bool> {
+        let path = remote(path)?;
+        self.with(|session| match session.stream.size(path) {
+            Ok(_) => Ok(true),
+            Err(FtpError::UnexpectedResponse(response))
+                if response.status == Status::FileUnavailable =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err.into()),
+        })
+    }
+
     fn make_dir(&self, path: &Path) -> io::Result<()> {
         let path = remote(path)?;
         self.with(|session| Ok(session.stream.mkdir(path)?))
@@ -843,6 +860,26 @@ mod tests {
         });
         assert_eq!(stopped.unwrap_err().to_string(), "Cancelled");
         assert_eq!(ftp.list(Path::new("/")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_new_file_does_not_empty_one_the_listing_leaves_out() {
+        let server = FakeServer::start();
+        std::fs::write(server.root().join(".htaccess"), b"deny from all").unwrap();
+        let ftp = server.connect();
+        assert!(ftp.list(Path::new("/")).unwrap().is_empty(), "not listed");
+        assert!(ftp.has_file(Path::new("/.htaccess")).unwrap());
+        assert!(!ftp.has_file(Path::new("/missing")).unwrap());
+
+        let root = crate::fs::Location {
+            backend: Arc::new(ftp),
+            dir: "/".into(),
+        };
+        root.make_file(".htaccess".as_ref()).unwrap();
+        root.make_file("new.txt".as_ref()).unwrap();
+        let on_disk = |name: &str| std::fs::read(server.root().join(name)).unwrap();
+        assert_eq!(on_disk(".htaccess"), b"deny from all");
+        assert_eq!(on_disk("new.txt"), b"");
     }
 
     #[test]

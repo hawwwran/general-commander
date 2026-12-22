@@ -924,3 +924,28 @@ fn ctrl_h_and_the_switch_leave_hidden_entries_out_of_both_sides() {
     press(&mut app, Key::Character("h".into()), Modifiers::CTRL);
     assert!(screen(&app).find(".netrc-like").is_ok());
 }
+
+#[test]
+fn shift_f4_asks_for_the_name_of_a_file_to_make() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    let mut app = app(&left, &right);
+    press(&mut app, Key::Named(Named::F4), Modifiers::SHIFT);
+    keep(&app, "new-file");
+    {
+        let mut ui = screen(&app);
+        assert!(ui.find("New file").is_ok());
+        assert!(ui.find("Create").is_ok());
+    }
+    key(&mut app, Named::Escape);
+
+    // What the task that makes the file reports: the list shows the file.
+    let here = Location::local(left.path().to_owned());
+    here.make_file("todo.txt".as_ref()).unwrap();
+    let _ = app.update(Message::Made(
+        Side::Left,
+        here.clone(),
+        Ok("todo.txt".into()),
+    ));
+    listed(&mut app, Side::Left, 2, &here);
+    assert!(screen(&app).find("todo.txt").is_ok());
+}

@@ -298,15 +298,20 @@ impl Connection {
                 )
             }
             // Each with a line that is no entry of the directory, as real servers send.
+            // Without the names that begin with a dot, as `ls` and many servers do.
             "LIST" => {
-                let listing = format!("total 0\r\n{}", self.listing(list_line)?);
+                let listing = format!("total 0\r\n{}", self.listing(list_line, false)?);
                 self.send(control, listing.as_bytes())?
             }
             "MLSD" if self.shared.mlsd => {
                 let own = "type=cdir;modify=20240101000000; .\r\n";
-                let listing = format!("{own}{}", self.listing(mlsd_line)?);
+                let listing = format!("{own}{}", self.listing(mlsd_line, true)?);
                 self.send(control, listing.as_bytes())?
             }
+            "SIZE" => match fs::metadata(self.on_disk(&self.seen(argument))) {
+                Ok(metadata) if metadata.is_file() => format!("213 {}", metadata.len()),
+                _ => "550 No such file".to_owned(),
+            },
             "RETR" => match fs::read(self.on_disk(&self.seen(argument))) {
                 Ok(content) => self.send(control, &content)?,
                 Err(err) => format!("550 {err}"),
@@ -391,11 +396,13 @@ impl Connection {
     fn listing(
         &self,
         line: fn(&str, &fs::Metadata, Option<&Path>) -> String,
+        with_hidden: bool,
     ) -> io::Result<String> {
         let mut names: Vec<_> = fs::read_dir(self.on_disk(&self.dir))?
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect::<io::Result<_>>()?;
         names.sort();
+        names.retain(|name| with_hidden || !name.as_encoded_bytes().starts_with(b"."));
         let mut listing = String::new();
         for name in names {
             let path = self.on_disk(&self.dir).join(&name);

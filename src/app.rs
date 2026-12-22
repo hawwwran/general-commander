@@ -1,7 +1,7 @@
 //! The window: two sides, each with its tabs of panes, one side active, the keys that
 //! drive them and what is asked or shown over them.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -101,6 +101,8 @@ pub enum Message {
     Viewer(viewer::Message),
     /// A folder was made or an entry renamed in the pane; the name is what it is now.
     Changed(Side, Result<OsString, String>),
+    /// A file was made in that folder, or was found there, for the editor to open.
+    Made(Side, Location, Result<OsString, String>),
     JobDone(Result<(), String>),
     CancelJob,
     /// The login the attempt of that number ended with.
@@ -144,6 +146,7 @@ enum Pending {
     /// in a few words.
     Queue(String, Vec<Transfer>),
     NewFolder(Side),
+    NewFile(Side),
     Rename(Side, OsString),
     /// The server to connect the pane to, with the logins `.netrc` knows.
     Connect(Side, Netrc),
@@ -456,7 +459,12 @@ impl App {
                 self.refresh(side, Some(name)),
                 self.refresh(side.other(), None),
             ]),
-            Message::Changed(side, Err(err)) => {
+            Message::Made(side, location, Ok(name)) => Task::batch([
+                self.refresh(side, Some(name.clone())),
+                self.refresh(side.other(), None),
+                self.edit_made(side, &location, &name),
+            ]),
+            Message::Made(side, _, Err(err)) | Message::Changed(side, Err(err)) => {
                 self.panes[side.index()].current_mut().notify(err);
                 Task::none()
             }
@@ -562,6 +570,7 @@ impl App {
             Key::Named(Named::F2) if modifiers.shift() => return self.show_queue(),
             Key::Named(Named::F2) => return self.ask_transfer(Carry::Queue),
             Key::Named(Named::F3) => return self.view_file(),
+            Key::Named(Named::F4) if modifiers.shift() => return self.ask_new_file(),
             Key::Named(Named::F4) => return self.edit_file(),
             Key::Named(Named::F5) => return self.ask_transfer(Carry::Copy),
             Key::Named(Named::F6) if modifiers.shift() => return self.ask_rename(),
@@ -1010,6 +1019,12 @@ impl App {
         self.ask(dialog, Pending::NewFolder(self.active))
     }
 
+    /// Shift+F4: the name of a file to make and open in the editor.
+    fn ask_new_file(&mut self) -> Task<Message> {
+        let dialog = Dialog::input("New file", "Name of the file", String::new(), "Create");
+        self.ask(dialog, Pending::NewFile(self.active))
+    }
+
     fn ask_rename(&mut self) -> Task<Message> {
         let Some(entry) = self.panes[self.active.index()].current().cursor_entry() else {
             return Task::none();
@@ -1157,6 +1172,7 @@ impl App {
                 None => Task::none(),
             },
             Pending::NewFolder(side) => self.make_folder(side, input.unwrap_or_default()),
+            Pending::NewFile(side) => self.make_file(side, input.unwrap_or_default()),
             Pending::Rename(side, from) => self.rename(side, from, input.unwrap_or_default()),
             Pending::Connect(side, netrc) => {
                 self.connect_to(side, &input.unwrap_or_default(), &netrc)
@@ -1235,6 +1251,42 @@ impl App {
             }),
             move |made| Message::Changed(side, made),
         )
+    }
+
+    fn make_file(&mut self, side: Side, name: String) -> Task<Message> {
+        let pane = self.panes[side.index()].current_mut();
+        let name = match entry_name(&name) {
+            Ok(name) => name,
+            Err(why) => {
+                pane.notify(why.to_owned());
+                return Task::none();
+            }
+        };
+        let location = pane.location().clone();
+        let made_in = location.clone();
+        Task::perform(
+            fs::off_thread(move || {
+                location.make_file(&name)?;
+                Ok(name)
+            }),
+            move |made| Message::Made(side, made_in.clone(), made),
+        )
+    }
+
+    /// Opens the file that was just made in the editor, unless the pane has gone to
+    /// another folder or something else is asked or done in the meantime: the user
+    /// has moved on.
+    fn edit_made(&mut self, side: Side, made_in: &Location, name: &OsStr) -> Task<Message> {
+        let shown = self.panes[side.index()].current().location();
+        // Nor over a dialog or a copy that came up since: a download takes their place.
+        if shown.title() != made_in.title() || self.modal.is_some() {
+            return Task::none();
+        }
+        let path = made_in.dir.join(name);
+        match made_in.backend.local_path(&path) {
+            Some(local) => edit_file(side, local),
+            None => self.fetch(side, path, Then::Edit),
+        }
     }
 
     fn rename(&mut self, side: Side, from: OsString, to: String) -> Task<Message> {

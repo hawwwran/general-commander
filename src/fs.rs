@@ -60,6 +60,10 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// Makes the file, or replaces it, with what `source` gives.
     fn write(&self, path: &Path, source: &mut dyn Read, progress: Progress) -> io::Result<()>;
 
+    /// Whether a file is at that path. Asked where a listing alone must not be
+    /// trusted: a server may leave names out of one, as many do with a leading dot.
+    fn has_file(&self, path: &Path) -> io::Result<bool>;
+
     fn make_dir(&self, path: &Path) -> io::Result<()>;
 
     /// Removes a file, or a link without what it points to.
@@ -119,6 +123,22 @@ impl Location {
 
     pub fn child(&self, name: &OsStr) -> Self {
         self.at(self.dir.join(name))
+    }
+
+    /// Makes an empty file of that name here, for the editor to open. A file that is
+    /// there is left as it is: it is looked for first, as writing would replace the
+    /// file's content with nothing.
+    pub fn make_file(&self, name: &OsStr) -> io::Result<()> {
+        let path = self.dir.join(name);
+        let listed = self.backend.list(&self.dir)?;
+        match listed.iter().find(|entry| entry.name == name) {
+            Some(entry) if entry.is_dir => {
+                Err(io::Error::other(format!("{} is a folder", name.display())))
+            }
+            Some(_) => Ok(()),
+            None if self.backend.has_file(&path)? => Ok(()),
+            None => self.backend.write(&path, &mut io::empty(), &mut |_| Ok(())),
+        }
     }
 
     /// The directory a path typed by the user names: one from the root, or one from
@@ -213,6 +233,23 @@ mod tests {
         assert_eq!(typed("/home/user", "../other/./x"), at("/home/other/x"));
         assert_eq!(typed("/home/user", "../../../.."), at("/"));
         assert_eq!(typed("/home/user", ""), None);
+    }
+
+    #[test]
+    fn a_new_file_is_empty_and_one_that_is_there_keeps_its_content() {
+        let dir = crate::testdir::TestDir::new();
+        let here = Location::local(dir.path().to_owned());
+        std::fs::write(dir.path().join("kept.txt"), b"content").unwrap();
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+
+        here.make_file(OsStr::new("new.txt")).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("new.txt")).unwrap(), b"");
+        here.make_file(OsStr::new("kept.txt")).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("kept.txt")).unwrap(),
+            b"content"
+        );
+        assert!(here.make_file(OsStr::new("docs")).is_err());
     }
 
     #[test]

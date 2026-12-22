@@ -493,6 +493,9 @@ mod tests {
         fn write(&self, path: &Path, source: &mut dyn Read, progress: Progress) -> io::Result<()> {
             Local.write(path, source, progress)
         }
+        fn has_file(&self, path: &Path) -> io::Result<bool> {
+            Local.has_file(path)
+        }
         fn make_dir(&self, path: &Path) -> io::Result<()> {
             Local.make_dir(path)
         }
