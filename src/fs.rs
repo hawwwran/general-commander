@@ -20,6 +20,18 @@ pub struct Entry {
     pub is_link: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    /// A file with a permission to run it.
+    pub executable: bool,
+    /// Without the permission to write that would let the user change it. False where
+    /// the backend cannot tell.
+    pub protected: bool,
+}
+
+impl Entry {
+    /// By the name, as on Unix: it starts with a dot.
+    pub fn is_hidden(&self) -> bool {
+        self.name.as_encoded_bytes().first() == Some(&b'.')
+    }
 }
 
 /// Told the bytes moved since it was last called. Its error stops the transfer, which is

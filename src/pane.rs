@@ -17,7 +17,7 @@ use iced::mouse::ScrollDelta;
 use iced::widget::{
     Id, button, column, container, mouse_area, operation, row, stack, text, text_input,
 };
-use iced::{Element, Length, Padding, Task, Theme, mouse};
+use iced::{Element, Font, Length, Padding, Task, Theme, font, mouse};
 
 use crate::fs::{self, Entry, Location};
 use crate::icon;
@@ -37,6 +37,8 @@ const LIST_PADDING: [f32; 2] = [0.0, 4.0];
 const ROW_PADDING: [f32; 2] = [0.0, 8.0];
 const SIDE_PADDING: [f32; 2] = [0.0, 12.0];
 const COLUMN_GAP: f32 = 12.0;
+/// Between a row's picture and its name.
+const ICON_GAP: f32 = 8.0;
 const SMALL: f32 = 12.0;
 const PATH_FIELD_PADDING: [f32; 2] = [3.0, 7.0];
 /// Around the picture on the button that copies the path.
@@ -828,12 +830,27 @@ impl Pane {
                 self.selected.contains(&entry.name),
             ),
         };
-        let name = plain(name).style(move |theme: &Theme| text::Style {
-            color: match (selected, is_dir) {
-                (true, _) => Some(theme::selected(theme)),
-                (false, true) => Some(theme::folder(theme)),
-                (false, false) => None,
-            },
+        let tone = Tone::of(self.entry_at(index), selected);
+        // A folder is told by its picture and its weight, not by a colour: colours
+        // are for what is out of the ordinary.
+        let (picture, weight) = if is_dir {
+            (icon::folder(), font::Weight::Bold)
+        } else {
+            (icon::file(), font::Weight::Normal)
+        };
+        let name = plain(name).font(Font {
+            weight,
+            ..Font::DEFAULT
+        });
+        let name = container(
+            row![picture, name]
+                .spacing(ICON_GAP)
+                .align_y(Vertical::Center),
+        )
+        .clip(true)
+        .style(move |theme: &Theme| container::Style {
+            text_color: tone.color(theme),
+            ..container::Style::default()
         });
         let detail = move |content: String| {
             plain(content).style(move |theme: &Theme| text::Style {
@@ -863,6 +880,39 @@ impl Pane {
         .on_press(Message::Pressed(index))
         .on_double_click(Message::Opened(index))
         .into()
+    }
+}
+
+/// What colours a row's name and picture.
+#[derive(Clone, Copy)]
+enum Tone {
+    Plain,
+    Selected,
+    Protected,
+    Hidden,
+    Executable,
+}
+
+impl Tone {
+    /// The first that applies. `entry` is None for the `..` row.
+    fn of(entry: Option<&Entry>, selected: bool) -> Self {
+        match entry {
+            _ if selected => Self::Selected,
+            Some(entry) if entry.protected => Self::Protected,
+            Some(entry) if entry.is_hidden() => Self::Hidden,
+            Some(entry) if entry.executable => Self::Executable,
+            _ => Self::Plain,
+        }
+    }
+
+    fn color(self, theme: &Theme) -> Option<iced::Color> {
+        match self {
+            Self::Plain => None,
+            Self::Selected => Some(theme::selected(theme)),
+            Self::Protected => Some(theme::protected(theme)),
+            Self::Hidden => Some(theme::muted(theme)),
+            Self::Executable => Some(theme::executable(theme)),
+        }
     }
 }
 
@@ -925,6 +975,8 @@ mod tests {
             is_link: false,
             size: 10,
             modified: None,
+            executable: false,
+            protected: false,
         }
     }
 

@@ -7,6 +7,10 @@ Each side has tabs, and the app comes back with the tabs it was left with. A cli
 a column's title orders the list by it, and again turns the order round. The window
 follows the desktop's light or dark setting.
 
+A folder's name is bold. A name has a colour only when there is something to say about
+it: grey for a hidden one (it starts with a dot), violet for one you have no permission
+to change, green for a file that can be run, and orange for what is selected.
+
 ## Keys
 
 | Key | What it does |

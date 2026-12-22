@@ -2,8 +2,10 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use super::{Backend, Entry, Progress, pump};
 use crate::spawn;
@@ -31,6 +33,14 @@ impl Backend for Local {
                 is_dir: metadata.as_ref().is_some_and(fs::Metadata::is_dir),
                 is_link: item.file_type().is_ok_and(|kind| kind.is_symlink()),
                 size: metadata.as_ref().map_or(0, fs::Metadata::len),
+                // By the bit alone: looking into each file for what a program starts
+                // with, as running one does, would read the whole folder's files.
+                executable: metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0),
+                protected: metadata.as_ref().is_some_and(|metadata| {
+                    Who::running().is_some_and(|who| !who.may_write(metadata))
+                }),
                 modified: metadata.and_then(|metadata| metadata.modified().ok()),
             });
         }
@@ -79,10 +89,108 @@ impl Backend for Local {
     }
 }
 
+/// Who the app runs as, for telling what it may write.
+struct Who {
+    user: u32,
+    groups: Vec<u32>,
+}
+
+impl Who {
+    /// None where the system does not say, and then nothing counts as protected.
+    fn running() -> Option<&'static Self> {
+        static WHO: OnceLock<Option<Who>> = OnceLock::new();
+        WHO.get_or_init(|| Self::parse(&fs::read_to_string("/proc/self/status").ok()?))
+            .as_ref()
+    }
+
+    /// From the kernel's status of the process, which has the ids the permissions are
+    /// checked against in the second column of its `Uid:` and `Gid:` lines:
+    ///
+    /// ```text
+    /// Uid:    1000    1000    1000    1000
+    /// Gid:    1000    1000    1000    1000
+    /// Groups: 4 27 1000
+    /// ```
+    fn parse(status: &str) -> Option<Self> {
+        let ids = |key: &str| {
+            let line = status.lines().find_map(|line| line.strip_prefix(key))?;
+            Some(line.split_whitespace().filter_map(|id| id.parse().ok()))
+        };
+        let user = ids("Uid:")?.nth(1)?;
+        let mut groups: Vec<u32> = ids("Groups:")?.collect();
+        groups.push(ids("Gid:")?.nth(1)?);
+        Some(Self { user, groups })
+    }
+
+    /// By the permission bits, as the kernel goes through them: the owner's, else the
+    /// group's, else the others'. Not what an access list or a read-only disk adds.
+    fn may_write(&self, metadata: &fs::Metadata) -> bool {
+        let bit = if self.user == 0 {
+            return true;
+        } else if metadata.uid() == self.user {
+            0o200
+        } else if self.groups.contains(&metadata.gid()) {
+            0o020
+        } else {
+            0o002
+        };
+        metadata.mode() & bit != 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::testdir::TestDir;
+
+    #[test]
+    fn the_ids_of_the_process_are_read_from_its_status() {
+        let status = "Name:\tapp\nUid:\t1000\t1001\t1000\t1000\nGid:\t50\t51\t50\t50\n\
+                      Groups:\t4 27 \nVmPeak:\t1 kB\n";
+        let who = Who::parse(status).unwrap();
+        assert_eq!(who.user, 1001);
+        assert_eq!(who.groups, [4, 27, 51]);
+        assert!(Who::parse("Name:\tapp\n").is_none());
+    }
+
+    #[test]
+    fn a_listing_tells_what_can_be_run_and_what_cannot_be_changed() {
+        let dir = TestDir::new();
+        let file = |name: &str, mode: u32| {
+            let path = dir.path().join(name);
+            fs::write(&path, b"x").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        file("plain.txt", 0o644);
+        file("script.sh", 0o755);
+        file("locked.txt", 0o444);
+        file(".hidden", 0o644);
+        fs::create_dir(dir.path().join("folder")).unwrap();
+
+        let mut entries = Local.list(dir.path()).unwrap();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let seen: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                let name = entry.name.to_str().unwrap();
+                (name, entry.executable, entry.protected, entry.is_hidden())
+            })
+            .collect();
+        // Root may write everything, so nothing is protected for it.
+        let locked = Who::running().is_some_and(|who| who.user != 0);
+        assert_eq!(
+            seen,
+            [
+                (".hidden", false, false, true),
+                ("folder", false, false, false),
+                ("locked.txt", false, locked, false),
+                ("plain.txt", false, false, false),
+                ("script.sh", true, false, false),
+            ]
+        );
+    }
 
     #[test]
     fn lists_files_directories_and_links() {

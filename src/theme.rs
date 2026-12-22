@@ -32,7 +32,9 @@ struct Colors {
     tint: Color,
     /// The cursor's row on the other side, and what the pointer is over.
     idle: Color,
-    folder: Color,
+    /// The names of files that can be run, and of what the user may not change.
+    executable: Color,
+    protected: Color,
     /// The names that are selected.
     marked: Color,
     danger: Color,
@@ -50,7 +52,8 @@ const LIGHT: Colors = Colors {
     on_accent: color!(0xFFFFFF),
     tint: color!(0xDDE7FC),
     idle: color!(0xEBEDF1),
-    folder: color!(0x234FB8),
+    executable: color!(0x15803D),
+    protected: color!(0x7C3AED),
     marked: color!(0xC2410C),
     danger: color!(0xC62828),
 };
@@ -67,7 +70,8 @@ const DARK: Colors = Colors {
     on_accent: color!(0x10131A),
     tint: color!(0x2B3B68),
     idle: color!(0x2A2E38),
-    folder: color!(0xA9C1FF),
+    executable: color!(0x6FD08C),
+    protected: color!(0xC4A7FF),
     marked: color!(0xFF9466),
     danger: color!(0xFF6B6B),
 };
@@ -368,8 +372,12 @@ pub fn muted(theme: &Theme) -> Color {
     colors(theme).muted
 }
 
-pub fn folder(theme: &Theme) -> Color {
-    colors(theme).folder
+pub fn executable(theme: &Theme) -> Color {
+    colors(theme).executable
+}
+
+pub fn protected(theme: &Theme) -> Color {
+    colors(theme).protected
 }
 
 /// The text of a selected row.

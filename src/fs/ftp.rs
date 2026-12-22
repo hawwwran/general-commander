@@ -23,7 +23,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use suppaftp::list::ListParser;
+use suppaftp::list::{File, ListParser, PosixPexQuery};
 use suppaftp::rustls::client::WebPkiServerVerifier;
 use suppaftp::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
@@ -530,11 +530,26 @@ fn entry(line: &str, mlsd: bool) -> Option<Entry> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') {
         return None;
     }
+    let may = |can: fn(&File, PosixPexQuery) -> bool| {
+        [
+            PosixPexQuery::Owner,
+            PosixPexQuery::Group,
+            PosixPexQuery::Others,
+        ]
+        .into_iter()
+        .any(|who| can(&file, who))
+    };
+    // A listing without permissions parses as one where nobody may anything.
+    let has_permissions = may(File::can_read) || may(File::can_write) || may(File::can_execute);
     Some(Entry {
         name: name.into(),
         is_dir: file.is_directory(),
         is_link: file.is_symlink(),
         size: file.size() as u64,
+        executable: file.is_file() && may(File::can_execute),
+        // Who the login is among owner, group and others the server does not say. On
+        // the hosting this app is for it is the owner.
+        protected: has_permissions && !file.can_write(PosixPexQuery::Owner),
         // What the parser gives for a line without a time.
         modified: Some(file.modified()).filter(|at| *at != SystemTime::UNIX_EPOCH),
     })

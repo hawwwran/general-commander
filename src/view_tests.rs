@@ -800,3 +800,36 @@ fn ctrl_and_shift_change_what_a_click_selects() {
     press(&mut app, Key::Named(Named::ArrowDown), Modifiers::SHIFT);
     assert!(summary(&app, "Selected: 3, 15 bytes"));
 }
+
+#[test]
+fn rows_have_pictures_and_only_the_unusual_ones_a_colour() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (left, right) = (TestDir::new(), TestDir::new());
+    fs::create_dir(left.path().join("projects")).unwrap();
+    fs::create_dir(left.path().join(".config")).unwrap();
+    for (name, mode) in [
+        ("notes.txt", 0o644),
+        ("deploy.sh", 0o755),
+        ("locked.conf", 0o444),
+        (".profile", 0o644),
+    ] {
+        let path = left.path().join(name);
+        fs::write(&path, b"12345").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let mut app = app(&left, &right);
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::Insert);
+    keep(&app, "kinds");
+    let mut ui = screen(&app);
+    for name in [
+        "projects",
+        ".config",
+        "notes.txt",
+        "deploy.sh",
+        "locked.conf",
+    ] {
+        assert!(ui.find(name).is_ok(), "{name} is not on the window");
+    }
+}
