@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=General Commander
+GenericName=File Manager
+GenericName[cs]=Správce souborů
+Comment=Two-pane file manager with tabs and FTP
+Comment[cs]=Dvoupanelový správce souborů se záložkami a FTP
+Exec=general-commander
+Icon=com.hawwwran.generalcommander
+Terminal=false
+Categories=System;FileTools;FileManager;
+Keywords=files;folders;ftp;commander;
+Keywords[cs]=soubory;složky;ftp;commander;
+StartupNotify=false
+StartupWMClass=com.hawwwran.generalcommander

@@ -68,6 +68,10 @@ cargo build --release
 The toolchain is pinned in `rust-toolchain.toml`. `gio` and `xdg-mime` are used at run
 time for the trash and for opening files.
 
+`data/install-local.sh` puts the app into the desktop's launcher for your user, with
+its icon; `--remove` takes it out again. The desktop finds a window's icon through that
+entry, so without it the window has none.
+
 `cargo dev` runs a build with Tasket's widget picker, which needs the `hwnhub` registry
 set up in `.cargo/config.toml`.
 
