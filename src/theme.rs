@@ -7,7 +7,7 @@
 use std::sync::LazyLock;
 
 use iced::theme::Palette;
-use iced::widget::{button, container, progress_bar, text, text_input};
+use iced::widget::{button, container, progress_bar, text, text_input, toggler};
 use iced::{Border, Color, Theme, border, color};
 
 const SIDE_RADIUS: f32 = 10.0;
@@ -356,6 +356,30 @@ pub fn detail(theme: &Theme, failed: bool) -> text::Style {
     let colors = colors(theme);
     text::Style {
         color: Some(if failed { colors.danger } else { colors.muted }),
+    }
+}
+
+/// A switch: in the accent while it is on.
+pub fn switch(theme: &Theme, status: toggler::Status) -> toggler::Style {
+    let colors = colors(theme);
+    let (toggler::Status::Active { is_toggled }
+    | toggler::Status::Hovered { is_toggled }
+    | toggler::Status::Disabled { is_toggled }) = status;
+    toggler::Style {
+        background: if is_toggled {
+            colors.accent
+        } else {
+            colors.edge
+        }
+        .into(),
+        background_border_width: 0.0,
+        background_border_color: Color::TRANSPARENT,
+        foreground: colors.surface.into(),
+        foreground_border_width: 0.0,
+        foreground_border_color: Color::TRANSPARENT,
+        text_color: Some(colors.muted),
+        border_radius: None,
+        padding_ratio: 0.15,
     }
 }
 

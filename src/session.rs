@@ -1,9 +1,11 @@
 //! What the window showed when the app was last used, to show it again: the folders of
-//! the tabs of each side. Kept in `general-commander/session` in the user's state
+//! the tabs of each side, and whether hidden entries were left out (`hidden no`). Kept
+//! in `general-commander/session` in the user's state
 //! directory, a line each:
 //!
 //! ```text
 //! active right
+//! hidden no
 //! left tab /home/user
 //! left shown /home/user/docs
 //! right shown /srv
@@ -29,6 +31,7 @@ pub struct Session {
     pub sides: [Tabs; 2],
     /// The side the keys go to: 0 for left.
     pub active: usize,
+    pub show_hidden: bool,
 }
 
 const SIDES: [&str; 2] = ["left", "right"];
@@ -39,12 +42,15 @@ impl Session {
         let mut sides = [const { Vec::new() }; 2];
         let mut shown = [0; 2];
         let mut active = 0;
+        let mut show_hidden = true;
         for line in text.lines() {
             let Some((word, rest)) = line.split_once(' ') else {
                 continue;
             };
             if word == "active" {
                 active = SIDES.iter().position(|side| *side == rest).unwrap_or(0);
+            } else if word == "hidden" {
+                show_hidden = rest != "no";
             } else if let Some(side) = SIDES.iter().position(|side| *side == word)
                 && let Some((kind, dir)) = rest.split_once(' ')
                 && !dir.is_empty()
@@ -63,6 +69,7 @@ impl Session {
         Some(Self {
             sides: [tabs(left, shown[0]), tabs(right, shown[1])],
             active,
+            show_hidden,
         })
     }
 
@@ -70,6 +77,9 @@ impl Session {
     /// is then the nearest one before it.
     fn to_text(&self) -> String {
         let mut text = format!("active {}\n", SIDES[self.active.min(1)]);
+        if !self.show_hidden {
+            text.push_str("hidden no\n");
+        }
         for (side, tabs) in SIDES.iter().zip(&self.sides) {
             let fits = |dir: &&PathBuf| dir.to_str().is_some_and(|dir| !dir.contains('\n'));
             let shown = tabs.dirs.iter().take(tabs.shown).filter(fits).count();
@@ -162,6 +172,7 @@ mod tests {
                 tabs(&["/"], 0),
             ],
             active: 1,
+            show_hidden: false,
         };
         assert_eq!(Session::parse(&session.to_text()), Some(session));
     }
@@ -178,6 +189,7 @@ mod tests {
         let session = Session {
             sides: [tabs(&["/a", "/b\nc", "/d"], 2), tabs(&["/e"], 0)],
             active: 0,
+            show_hidden: true,
         };
         let read = Session::parse(&session.to_text()).unwrap();
         assert_eq!(read.sides[0], tabs(&["/a", "/d"], 1));
@@ -195,6 +207,7 @@ mod tests {
         store.keep(Session {
             sides: [tabs(&[gone.to_str().unwrap()], 0), tabs(&[here], 0)],
             active: 0,
+            show_hidden: true,
         });
         let last = Store::at(Some(file)).last().unwrap();
         assert_eq!(last.sides[0], tabs(&[here], 0));

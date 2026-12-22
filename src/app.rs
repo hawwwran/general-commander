@@ -231,7 +231,9 @@ impl App {
 
     /// Without the user's `.netrc` and trusted certificates.
     pub fn starting(session: session::Store) -> (Self, Task<Message>) {
-        let ((left, list_left), (right, list_right), active) = match session.last() {
+        let last = session.last();
+        let show_hidden = last.as_ref().is_none_or(|last| last.show_hidden);
+        let ((left, list_left), (right, list_right), active) = match last {
             Some(last) => (
                 Tabs::restored(&last.sides[0]),
                 Tabs::restored(&last.sides[1]),
@@ -248,6 +250,7 @@ impl App {
             }
         };
         let mut app = Self::with(left, right);
+        app.show_hidden(show_hidden);
         if active == Side::Right.index() {
             app.active = Side::Right;
         }
@@ -284,7 +287,9 @@ impl App {
 
     fn with(left: Tabs, right: Tabs) -> Self {
         Self {
-            panes: [left, right],
+            // The right side's bar ends at the corner of the window, where the switch
+            // for the whole window is looked for.
+            panes: [left, right.with_hidden_switch()],
             active: Side::Left,
             modal: None,
             window_height: 0.0,
@@ -352,6 +357,7 @@ impl App {
         self.session.keep(Session {
             sides: [self.panes[0].session(), self.panes[1].session()],
             active: self.active.index(),
+            show_hidden: self.panes[0].shows_hidden(),
         });
         task
     }
@@ -590,6 +596,10 @@ impl App {
             Key::Named(Named::Backspace) => pane::Message::Parent,
             Key::Named(Named::Insert) => pane::Message::Select { advance: true },
             Key::Named(Named::Space) => pane::Message::Select { advance: false },
+            Key::Character("h" | "H") if modifiers.command() => {
+                self.show_hidden(!self.panes[0].shows_hidden());
+                return Task::none();
+            }
             Key::Character("r" | "R") if modifiers.command() => pane::Message::Reload,
             Key::Character("l" | "L") if modifiers.command() => pane::Message::EditPath,
             Key::Character("f" | "F") if modifiers.command() => return self.ask_connect(),
@@ -618,6 +628,10 @@ impl App {
             tabs::Action::None => Task::none(),
             tabs::Action::Run(task) => task.map(move |message| Message::Pane(side, message)),
             tabs::Action::Activate(path) => self.launch(side, path),
+            tabs::Action::ShowHidden(show) => {
+                self.show_hidden(show);
+                Task::none()
+            }
         }
     }
 
@@ -625,6 +639,12 @@ impl App {
     fn on_tabs(&mut self, change: impl FnOnce(&mut Tabs) -> Task<tabs::Message>) -> Task<Message> {
         let side = self.active;
         change(&mut self.panes[side.index()]).map(move |message| Message::Pane(side, message))
+    }
+
+    fn show_hidden(&mut self, show: bool) {
+        for tabs in &mut self.panes {
+            tabs.show_hidden(show);
+        }
     }
 
     fn refresh(&mut self, side: Side, focus: Option<OsString>) -> Task<Message> {

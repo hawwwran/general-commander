@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use iced::alignment::Vertical;
-use iced::widget::{button, column, container, mouse_area, row, text};
+use iced::widget::{button, column, container, mouse_area, row, space, text, toggler};
 use iced::{Element, Length, Size, Task};
 
 use crate::fs::Location;
@@ -25,6 +25,8 @@ const TAB_GAP: f32 = 4.0;
 const ADD_WIDTH: f32 = 30.0;
 /// The frame around the pane.
 const FRAME: f32 = 1.0;
+/// The room the switch for hidden entries takes at the end of a bar.
+const SWITCH_WIDTH: f32 = 96.0;
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -36,6 +38,8 @@ pub enum Message {
     /// The pointer came over the tab at that place, or left it.
     Hovered(usize),
     Unhovered(usize),
+    /// The switch for hidden entries was set.
+    Hidden(bool),
 }
 
 impl Message {
@@ -52,7 +56,7 @@ impl Message {
                     | pane::Message::Sorted(_)
             ),
             Self::Chosen(_) | Self::Closed(_) | Self::Added => true,
-            Self::Hovered(_) | Self::Unhovered(_) => false,
+            Self::Hovered(_) | Self::Unhovered(_) | Self::Hidden(_) => false,
         }
     }
 }
@@ -63,6 +67,8 @@ pub enum Action {
     Run(Task<Message>),
     /// Enter on a file, with its path in the location of the tab shown.
     Activate(PathBuf),
+    /// Hidden entries are to be shown, or not, in every tab of the window.
+    ShowHidden(bool),
 }
 
 pub struct Tabs {
@@ -74,6 +80,9 @@ pub struct Tabs {
     /// a tab: Iced tells of the pointer by place too, so a tab that comes to be under
     /// the pointer as tabs open and close is known to be there without a word.
     hovered: Option<usize>,
+    show_hidden: bool,
+    /// This side's bar ends with the switch for hidden entries.
+    has_switch: bool,
 }
 
 struct Tab {
@@ -93,6 +102,8 @@ impl Tabs {
             ids: 0,
             size: Size::ZERO,
             hovered: None,
+            show_hidden: true,
+            has_switch: false,
         };
         let task = tabs.insert(0, location, None);
         (tabs, task)
@@ -159,6 +170,7 @@ impl Tabs {
             Message::Chosen(index) => Action::Run(self.show(index)),
             Message::Closed(index) => Action::Run(self.close(index)),
             Message::Added => Action::Run(self.add()),
+            Message::Hidden(show) => Action::ShowHidden(show),
             Message::Hovered(index) => {
                 self.hovered = Some(index);
                 Action::None
@@ -229,6 +241,25 @@ impl Tabs {
     }
 
     /// The room the side has to draw in.
+    /// The bar of this side ends with the switch for hidden entries. It is one switch
+    /// for the window, so one side has it.
+    pub fn with_hidden_switch(mut self) -> Self {
+        self.has_switch = true;
+        self
+    }
+
+    pub fn shows_hidden(&self) -> bool {
+        self.show_hidden
+    }
+
+    /// In every tab, and in the ones opened from now on.
+    pub fn show_hidden(&mut self, show: bool) {
+        self.show_hidden = show;
+        for tab in &mut self.tabs {
+            tab.pane.show_hidden(show);
+        }
+    }
+
     pub fn set_size(&mut self, size: Size) {
         self.size = size;
         for tab in &mut self.tabs {
@@ -239,7 +270,8 @@ impl Tabs {
     /// A tab that fills its share of a row cannot be told how wide to be at most, so
     /// the width is worked out here.
     fn tab_width(&self) -> f32 {
-        let share = (self.size.width - ADD_WIDTH) / self.tabs.len() as f32 - TAB_GAP;
+        let switch = if self.has_switch { SWITCH_WIDTH } else { 0.0 };
+        let share = (self.size.width - ADD_WIDTH - switch) / self.tabs.len() as f32 - TAB_GAP;
         share.clamp(TAB_WIDTH_LEAST, TAB_WIDTH)
     }
 
@@ -253,6 +285,7 @@ impl Tabs {
         let id = self.ids;
         let (mut pane, task) = Pane::new(location);
         pane.set_height(self.size.height - BAR_HEIGHT - 2.0 * FRAME);
+        pane.show_hidden(self.show_hidden);
         self.tabs.insert(
             index,
             Tab {
@@ -322,16 +355,29 @@ impl Tabs {
                 .style(theme::quiet_button)
                 .on_press(Message::Added),
         );
-        let bar = container(
-            row(tabs)
-                .push(add)
-                .spacing(TAB_GAP)
-                .align_y(Vertical::Center),
-        )
-        .height(BAR_HEIGHT)
-        .width(Length::Fill)
-        .align_y(Vertical::Center)
-        .clip(true);
+        let mut bar = row(tabs)
+            .push(add)
+            .spacing(TAB_GAP)
+            .align_y(Vertical::Center);
+        if self.has_switch {
+            let switch = toggler(self.show_hidden)
+                .label("Hidden")
+                .size(16)
+                .text_size(13)
+                .spacing(6)
+                .style(theme::switch)
+                .on_toggle(Message::Hidden);
+            bar = bar.push(space::horizontal()).push(here(
+                container(switch)
+                    .width(SWITCH_WIDTH)
+                    .align_x(iced::alignment::Horizontal::Right),
+            ));
+        }
+        let bar = container(bar)
+            .height(BAR_HEIGHT)
+            .width(Length::Fill)
+            .align_y(Vertical::Center)
+            .clip(true);
         let tab = &self.tabs[self.shown];
         let id = tab.id;
         let pane = tab

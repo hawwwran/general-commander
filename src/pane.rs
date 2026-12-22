@@ -182,7 +182,11 @@ pub enum Action {
 
 pub struct Pane {
     location: Location,
+    /// What the folder holds, as it was read.
+    listing: Vec<Entry>,
+    /// What of it the list shows, in the order it shows it.
     entries: Vec<Entry>,
+    show_hidden: bool,
     order: Order,
     cursor: usize,
     top: usize,
@@ -225,7 +229,9 @@ impl Pane {
     pub fn new(location: Location) -> (Self, Task<Message>) {
         let mut pane = Self {
             location: location.clone(),
+            listing: Vec::new(),
             entries: Vec::new(),
+            show_hidden: true,
             order: Order {
                 by: Column::Name,
                 descending: false,
@@ -306,14 +312,53 @@ impl Pane {
         self.entry_at(self.cursor)
     }
 
+    /// Whether the folder has an entry of that name, shown or not.
     pub fn holds(&self, name: &OsStr) -> bool {
-        self.row_of(name).is_some()
+        self.listing.iter().any(|entry| entry.name == name)
     }
 
-    /// How many of `entries` have a namesake in this pane.
+    /// Hidden entries, the ones whose names begin with a dot, are listed or left out.
+    pub fn show_hidden(&mut self, show: bool) {
+        if self.show_hidden == show {
+            return;
+        }
+        self.show_hidden = show;
+        let under_cursor = self.cursor_entry().map(|entry| entry.name.clone());
+        self.arrange();
+        if let Some(row) = under_cursor.and_then(|name| self.row_of(&name)) {
+            self.cursor = row;
+        }
+        self.cursor = self.cursor.min(self.last_row());
+        self.keep_cursor_visible();
+    }
+
+    /// Makes the list of what was read: without the hidden entries where they are not
+    /// shown, in the order asked for. Nothing that is left out stays selected, as an
+    /// operation must not take what the user does not see.
+    fn arrange(&mut self) {
+        let show_hidden = self.show_hidden;
+        self.entries = self
+            .listing
+            .iter()
+            .filter(|entry| show_hidden || !entry.is_hidden())
+            .cloned()
+            .collect();
+        self.order.sort(&mut self.entries);
+        let shown: HashSet<&OsStr> = self
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_os_str())
+            .collect();
+        self.selected
+            .retain(|name| shown.contains(name.as_os_str()));
+        self.anchor = None;
+        self.search = None;
+    }
+
+    /// How many of `entries` have a namesake in this pane's folder, shown or not.
     pub fn count_held(&self, entries: &[Entry]) -> usize {
         let names: HashSet<&OsStr> = self
-            .entries
+            .listing
             .iter()
             .map(|entry| entry.name.as_os_str())
             .collect();
@@ -553,31 +598,22 @@ impl Pane {
         let Some(heading) = self.heading.take() else {
             return;
         };
-        let mut entries = match listing {
+        self.listing = match listing {
             Ok(entries) => entries,
             Err(err) => {
                 self.notify(err);
                 return;
             }
         };
-        self.order.sort(&mut entries);
         self.location = heading.location;
-        self.entries = entries;
-        self.anchor = None;
-        if heading.reload {
-            let present: HashSet<&OsStr> = self
-                .entries
-                .iter()
-                .map(|entry| entry.name.as_os_str())
-                .collect();
-            self.selected
-                .retain(|name| present.contains(name.as_os_str()));
-        } else {
+        if !heading.reload {
             self.selected.clear();
-            self.search = None;
             self.cursor = 0;
             self.top = 0;
         }
+        let search = self.search.take().filter(|_| heading.reload);
+        self.arrange();
+        self.search = search;
         if let Some(row) = heading.focus.and_then(|name| self.row_of(&name)) {
             self.cursor = row;
         }
@@ -1503,6 +1539,43 @@ mod tests {
         pane.update(Message::SearchBack);
         pane.update(Message::SearchBack);
         assert!(!pane.is_searching());
+    }
+
+    #[test]
+    fn hidden_entries_can_be_left_out_of_the_list() {
+        let (mut pane, _) = Pane::new(Location::local("/home/user".into()));
+        let listing = || {
+            vec![
+                entry(".cache", true),
+                entry(".profile", false),
+                entry("notes.txt", false),
+                entry("work", true),
+            ]
+        };
+        listed(&mut pane, listing());
+        pane.update(Message::SelectAll);
+        pane.update(Message::Move(Motion::End));
+        assert_eq!(pane.cursor_entry().unwrap().name, "notes.txt");
+
+        pane.show_hidden(false);
+        assert_eq!(names(&pane), ["work", "notes.txt"]);
+        assert_eq!(pane.cursor_entry().unwrap().name, "notes.txt");
+        assert_eq!(pane.selected.len(), 2, "what is not seen is not selected");
+        assert_eq!(pane.summary(), "Selected: 2, 10 bytes");
+        assert!(
+            pane.holds(OsStr::new(".profile")),
+            "it is still in the folder"
+        );
+        assert_eq!(pane.count_held(&[entry(".cache", true)]), 1);
+
+        // The next listing is cut the same way.
+        pane.update(Message::Reload);
+        listed(&mut pane, listing());
+        assert_eq!(names(&pane), ["work", "notes.txt"]);
+
+        pane.show_hidden(true);
+        assert_eq!(names(&pane), [".cache", "work", ".profile", "notes.txt"]);
+        assert_eq!(pane.cursor_entry().unwrap().name, "notes.txt");
     }
 
     #[test]

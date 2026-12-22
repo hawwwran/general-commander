@@ -26,6 +26,7 @@ to change, green for a file that can be run, and orange for what is selected.
 | Ctrl+A | Select all |
 | Escape, a click under the last row | Select nothing |
 | Ctrl+R | Read the folder again |
+| Ctrl+H, the Hidden switch at the top right | Leave hidden entries (a name that begins with a dot) out of the lists, or show them again |
 | Ctrl+L, a click on the path | Type the path of the folder to show; Enter goes there, Escape leaves it |
 | F3 | View the file: text, raw characters or hex (1, 2, 3 switch) |
 | F4 | Edit the file in an editor outside the app |

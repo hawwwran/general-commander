@@ -891,3 +891,36 @@ fn typing_looks_for_a_name_and_takes_some_keys_while_it_does() {
     press(&mut app, Key::Character("a".into()), Modifiers::CTRL);
     assert!(screen(&app).find("Selected: 3, 15 bytes").is_ok());
 }
+
+#[test]
+fn ctrl_h_and_the_switch_leave_hidden_entries_out_of_both_sides() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    fs::write(left.path().join(".profile"), b"12345").unwrap();
+    fs::write(left.path().join("notes.txt"), b"12345").unwrap();
+    fs::write(right.path().join(".netrc-like"), b"12345").unwrap();
+    let mut app = app(&left, &right);
+    assert!(screen(&app).find(".profile").is_ok(), "shown at first");
+
+    press(&mut app, Key::Character("h".into()), Modifiers::CTRL);
+    keep(&app, "hidden-off");
+    {
+        let mut ui = screen(&app);
+        assert!(ui.find(".profile").is_err());
+        assert!(ui.find(".netrc-like").is_err());
+        assert!(ui.find("notes.txt").is_ok());
+        assert!(ui.find("Files: 1, folders: 0").is_ok());
+    }
+
+    // A new tab follows the switch as well.
+    ctrl(&mut app, "t");
+    listed(
+        &mut app,
+        Side::Left,
+        1,
+        &Location::local(left.path().to_owned()),
+    );
+    assert!(screen(&app).find(".profile").is_err());
+
+    press(&mut app, Key::Character("h".into()), Modifiers::CTRL);
+    assert!(screen(&app).find(".netrc-like").is_ok());
+}
