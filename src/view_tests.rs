@@ -89,3 +89,99 @@ fn keys_go_to_the_active_pane() {
     assert!(ui.find("Selected: 1, 5 bytes").is_ok());
     assert!(ui.find("Selected: 1, 3 bytes").is_ok());
 }
+
+#[test]
+fn copy_asks_first_and_says_what_is_in_the_way() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    fs::write(left.path().join("a.txt"), b"new").unwrap();
+    fs::write(left.path().join("b.txt"), b"new").unwrap();
+    fs::write(right.path().join("b.txt"), b"old").unwrap();
+
+    let mut app = app(&left, &right);
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::F5);
+    assert!(screen(&app).find("Copy \"a.txt\" to").is_ok());
+    assert!(screen(&app).find("Skip existing").is_err());
+    key(&mut app, Named::Escape);
+    assert!(screen(&app).find("Copy \"a.txt\" to").is_err());
+
+    key(&mut app, Named::Insert);
+    key(&mut app, Named::Insert);
+    key(&mut app, Named::F6);
+    keep(&app, "move-with-clash");
+    let mut ui = screen(&app);
+    for text in [
+        "Move 2 items to",
+        "1 of them is there already.",
+        "Overwrite",
+        "Skip existing",
+        "Cancel",
+    ] {
+        assert!(ui.find(text).is_ok(), "{text} is not in the dialog");
+    }
+}
+
+#[test]
+fn delete_names_the_trash_or_warns_that_it_is_for_good() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    fs::write(left.path().join("a.txt"), b"content").unwrap();
+
+    let mut app = app(&left, &right);
+    key(&mut app, Named::F8);
+    assert!(
+        screen(&app).find("Move \"a.txt\" to the trash?").is_err(),
+        "the cursor is on the parent row, which nothing acts on"
+    );
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::F8);
+    assert!(screen(&app).find("Move \"a.txt\" to the trash?").is_ok());
+    key(&mut app, Named::Escape);
+
+    let _ = app.update(Message::Key(Key::Named(Named::Delete), Modifiers::SHIFT));
+    keep(&app, "delete-for-good");
+    assert!(screen(&app).find("Delete \"a.txt\" for good?").is_ok());
+    assert!(screen(&app).find("This cannot be undone.").is_ok());
+    // Enter is on Cancel: nothing is deleted.
+    key(&mut app, Named::Enter);
+    assert!(left.path().join("a.txt").exists());
+    assert!(screen(&app).find("This cannot be undone.").is_err());
+}
+
+#[test]
+fn a_transfer_between_panes_on_one_folder_is_refused() {
+    let dir = TestDir::new();
+    fs::write(dir.path().join("a.txt"), b"content").unwrap();
+    let mut app = app(&dir, &dir);
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::F5);
+    assert!(screen(&app).find("Both panes show the same folder").is_ok());
+}
+
+#[test]
+fn the_bar_names_the_function_keys() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    let app = app(&left, &right);
+    let mut ui = screen(&app);
+    for text in ["F5 Copy", "F6 Move", "F7 New folder", "F8 Delete"] {
+        assert!(ui.find(text).is_ok(), "{text} is not on the bar");
+    }
+}
+
+#[test]
+fn rename_refuses_a_name_that_is_taken() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    fs::write(left.path().join("a.txt"), b"a").unwrap();
+    fs::write(left.path().join("b.txt"), b"b").unwrap();
+
+    let mut app = app(&left, &right);
+    key(&mut app, Named::ArrowDown);
+    let _ = app.update(Message::Key(Key::Named(Named::F6), Modifiers::SHIFT));
+    keep(&app, "rename");
+    assert!(screen(&app).find("New name").is_ok());
+    let _ = app.update(Message::Dialog(crate::dialog::Message::Typed(
+        "b.txt".into(),
+    )));
+    let _ = app.update(Message::Dialog(crate::dialog::Message::Submitted));
+    assert!(screen(&app).find("b.txt is there already").is_ok());
+    assert_eq!(fs::read(left.path().join("b.txt")).unwrap(), b"b");
+}

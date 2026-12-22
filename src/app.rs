@@ -1,14 +1,36 @@
-//! The window: two panes side by side, one of them active, and the keys that drive them.
+//! The window: two panes side by side, one of them active, the keys that drive them and
+//! what is asked or shown over them.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
+use iced::alignment::Vertical;
+use iced::event::{self, Event};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
-use iced::widget::row;
-use iced::{Element, Size, Subscription, Task, window};
+use iced::widget::{button, center, column, container, opaque, row, stack, text};
+use iced::{Element, Length, Size, Subscription, Task, window};
 
-use crate::fs::{self, Location};
+use crate::dialog::{self, Dialog};
+use crate::fs::{self, Entry, Location};
 use crate::launcher;
+use crate::ops::{self, Existing, Job, Tracker, Transfer};
 use crate::pane::{self, Motion, Pane};
+use crate::theme;
+use crate::ui::{here, plain};
+
+const BAR_HEIGHT: f32 = 36.0;
+/// How often the progress of a job is drawn again.
+const TICK: Duration = Duration::from_millis(150);
+
+/// The bar under the panes: what its buttons say and the key each one stands for.
+const BAR: [(&str, Named); 4] = [
+    ("F5 Copy", Named::F5),
+    ("F6 Move", Named::F6),
+    ("F7 New folder", Named::F7),
+    ("F8 Delete", Named::F8),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -39,13 +61,39 @@ pub enum Message {
     WindowOpened(window::Id),
     Resized(Size),
     Launched(Side, Result<(), String>),
+    Dialog(dialog::Message),
+    /// A folder was made or an entry renamed in the pane; the name is what it is now.
+    Changed(Side, Result<OsString, String>),
+    JobDone(Result<(), String>),
+    CancelJob,
+    Tick,
     #[cfg(feature = "tasket")]
     Probe(tasket_probe::Message),
+}
+
+/// What is over the panes and takes the keys.
+enum Modal {
+    Ask(Dialog, Pending),
+    Working(Working),
+}
+
+/// What the answer to a dialog sets off.
+enum Pending {
+    /// A job for each button that does not cancel.
+    Jobs(Vec<Job>),
+    NewFolder(Side),
+    Rename(Side, OsString),
+}
+
+struct Working {
+    verb: &'static str,
+    tracker: Arc<Tracker>,
 }
 
 pub struct App {
     panes: [Pane; 2],
     active: Side,
+    modal: Option<Modal>,
     #[cfg(feature = "tasket")]
     probe: tasket_probe::Probe,
 }
@@ -57,12 +105,7 @@ impl App {
         let started_in = std::env::current_dir().unwrap_or_else(|_| home.clone());
         let (left, list_left) = Pane::new(Location::local(started_in));
         let (right, list_right) = Pane::new(Location::local(home));
-        let app = Self {
-            panes: [left, right],
-            active: Side::Left,
-            #[cfg(feature = "tasket")]
-            probe: tasket_probe::Probe::new(),
-        };
+        let app = Self::with(left, right);
         let tasks = Task::batch([
             list_left.map(|message| Message::Pane(Side::Left, message)),
             list_right.map(|message| Message::Pane(Side::Right, message)),
@@ -75,24 +118,33 @@ impl App {
 
     #[cfg(test)]
     pub fn showing(left: Location, right: Location) -> Self {
+        Self::with(Pane::new(left).0, Pane::new(right).0)
+    }
+
+    fn with(left: Pane, right: Pane) -> Self {
         Self {
-            panes: [Pane::new(left).0, Pane::new(right).0],
+            panes: [left, right],
             active: Side::Left,
+            modal: None,
             #[cfg(feature = "tasket")]
             probe: tasket_probe::Probe::new(),
         }
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        Subscription::batch([
-            keyboard::listen().filter_map(pressed),
+        let mut subscriptions = vec![
+            event::listen_with(key_pressed),
             // The size at boot can be asked for before the window exists, and not every
             // desktop sends a resize when it opens.
             window::open_events().map(Message::WindowOpened),
             window::resize_events().map(|(_, size)| Message::Resized(size)),
-            #[cfg(feature = "tasket")]
-            self.probe.subscription().map(Message::Probe),
-        ])
+        ];
+        if matches!(self.modal, Some(Modal::Working(_))) {
+            subscriptions.push(iced::time::every(TICK).map(|_| Message::Tick));
+        }
+        #[cfg(feature = "tasket")]
+        subscriptions.push(self.probe.subscription().map(Message::Probe));
+        Subscription::batch(subscriptions)
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -110,7 +162,7 @@ impl App {
             Message::WindowOpened(id) => window::size(id).map(Message::Resized),
             Message::Resized(size) => {
                 for pane in &mut self.panes {
-                    pane.set_height(size.height);
+                    pane.set_height(size.height - BAR_HEIGHT);
                 }
                 Task::none()
             }
@@ -120,17 +172,58 @@ impl App {
                 }
                 Task::none()
             }
+            Message::Dialog(message) => {
+                let Some(Modal::Ask(dialog, _)) = &mut self.modal else {
+                    return Task::none();
+                };
+                let outcome = dialog.update(message);
+                self.answer(outcome)
+            }
+            Message::Changed(side, Ok(name)) => Task::batch([
+                self.refresh(side, Some(name)),
+                self.refresh(side.other(), None),
+            ]),
+            Message::Changed(side, Err(err)) => {
+                self.panes[side.index()].notify(err);
+                Task::none()
+            }
+            Message::JobDone(done) => self.job_done(done),
+            Message::CancelJob => {
+                if let Some(Modal::Working(working)) = &self.modal {
+                    working.tracker.cancel();
+                }
+                Task::none()
+            }
+            Message::Tick => Task::none(),
             #[cfg(feature = "tasket")]
             Message::Probe(message) => self.probe.update(message).map(Message::Probe),
         }
     }
 
     fn key(&mut self, key: &Key, modifiers: Modifiers) -> Task<Message> {
+        match &mut self.modal {
+            Some(Modal::Ask(dialog, _)) => {
+                let outcome = dialog.key(key);
+                return self.answer(outcome);
+            }
+            Some(Modal::Working(working)) => {
+                if matches!(key, Key::Named(Named::Escape)) {
+                    working.tracker.cancel();
+                }
+                return Task::none();
+            }
+            None => {}
+        }
         let message = match key.as_ref() {
             Key::Named(Named::Tab) => {
                 self.active = self.active.other();
                 return Task::none();
             }
+            Key::Named(Named::F5) => return self.ask_transfer(false),
+            Key::Named(Named::F6) if modifiers.shift() => return self.ask_rename(),
+            Key::Named(Named::F6) => return self.ask_transfer(true),
+            Key::Named(Named::F7) => return self.ask_new_folder(),
+            Key::Named(Named::F8 | Named::Delete) => return self.ask_delete(modifiers.shift()),
             Key::Named(Named::ArrowUp) => pane::Message::Move(Motion::Up),
             Key::Named(Named::ArrowDown) => pane::Message::Move(Motion::Down),
             Key::Named(Named::PageUp) => pane::Message::Move(Motion::PageUp),
@@ -155,6 +248,12 @@ impl App {
         }
     }
 
+    fn refresh(&mut self, side: Side, focus: Option<OsString>) -> Task<Message> {
+        self.panes[side.index()]
+            .refresh(focus)
+            .map(move |message| Message::Pane(side, message))
+    }
+
     fn launch(&mut self, side: Side, path: PathBuf) -> Task<Message> {
         let pane = &mut self.panes[side.index()];
         let Some(local) = pane.location().backend.local_path(&path) else {
@@ -164,6 +263,217 @@ impl App {
         Task::perform(
             fs::off_thread(move || launcher::open(&local)),
             move |launched| Message::Launched(side, launched),
+        )
+    }
+
+    fn ask(&mut self, dialog: Dialog, pending: Pending) -> Task<Message> {
+        let opened = dialog.opened();
+        self.modal = Some(Modal::Ask(dialog, pending));
+        opened
+    }
+
+    /// F5 and F6: what is marked in the active pane goes to the other pane's folder.
+    fn ask_transfer(&mut self, moving: bool) -> Task<Message> {
+        let from = &self.panes[self.active.index()];
+        let to = &self.panes[self.active.other().index()];
+        let entries = from.marked();
+        if entries.is_empty() {
+            return Task::none();
+        }
+        let verb = if moving { "Move" } else { "Copy" };
+        let clashes = to.count_held(&entries);
+        let mut lines = vec![
+            format!("{verb} {} to", described(&entries)),
+            to.location().title(),
+        ];
+        let transfer = |existing| Transfer {
+            from: from.location().clone(),
+            entries: entries.clone(),
+            to: to.location().clone(),
+            existing,
+        };
+        let job = |existing| {
+            if moving {
+                Job::Move(transfer(existing))
+            } else {
+                Job::Copy(transfer(existing))
+            }
+        };
+        if let Some(why) = transfer(Existing::Skip).refusal() {
+            self.panes[self.active.index()].notify(why.to_owned());
+            return Task::none();
+        }
+        let (dialog, jobs) = if clashes == 0 {
+            // Nothing of that name is there now. Should something turn up before the
+            // job gets to it, it is left alone.
+            let dialog = Dialog::confirm(verb, lines, &[verb], 0);
+            (dialog, vec![job(Existing::Skip)])
+        } else {
+            lines.push(match (entries.len(), clashes) {
+                (1, _) => "It is there already.".to_owned(),
+                (_, 1) => "1 of them is there already.".to_owned(),
+                _ => format!("{clashes} of them are there already."),
+            });
+            // Enter is on the answer that loses nothing.
+            let dialog = Dialog::confirm(verb, lines, &["Overwrite", "Skip existing"], 1);
+            (dialog, vec![job(Existing::Overwrite), job(Existing::Skip)])
+        };
+        self.ask(dialog, Pending::Jobs(jobs))
+    }
+
+    /// F8 and Delete put what is marked into the trash, where the location has one. With
+    /// Shift, and where there is no trash, it is deleted for good.
+    fn ask_delete(&mut self, for_good: bool) -> Task<Message> {
+        let pane = &self.panes[self.active.index()];
+        let entries = pane.marked();
+        if entries.is_empty() {
+            return Task::none();
+        }
+        let trash = !for_good && pane.location().backend.has_trash();
+        let what = described(&entries);
+        let dialog = if trash {
+            let lines = vec![format!("Move {what} to the trash?")];
+            Dialog::confirm("Delete", lines, &["Move to trash"], 0)
+        } else {
+            let lines = vec![
+                format!("Delete {what} for good?"),
+                "This cannot be undone.".to_owned(),
+            ];
+            // Enter is on Cancel.
+            Dialog::confirm("Delete", lines, &["Delete"], 1)
+        };
+        let job = Job::Delete {
+            from: pane.location().clone(),
+            entries,
+            trash,
+        };
+        self.ask(dialog, Pending::Jobs(vec![job]))
+    }
+
+    fn ask_new_folder(&mut self) -> Task<Message> {
+        let dialog = Dialog::input("New folder", "Name of the folder", String::new(), "Create");
+        self.ask(dialog, Pending::NewFolder(self.active))
+    }
+
+    fn ask_rename(&mut self) -> Task<Message> {
+        let Some(entry) = self.panes[self.active.index()].cursor_entry() else {
+            return Task::none();
+        };
+        let name = entry.name.clone();
+        let dialog = Dialog::input(
+            "Rename",
+            "New name",
+            name.to_string_lossy().into_owned(),
+            "Rename",
+        );
+        self.ask(dialog, Pending::Rename(self.active, name))
+    }
+
+    fn answer(&mut self, outcome: dialog::Outcome) -> Task<Message> {
+        let (button, input) = match outcome {
+            dialog::Outcome::Open => return Task::none(),
+            dialog::Outcome::Cancelled => {
+                self.modal = None;
+                return Task::none();
+            }
+            dialog::Outcome::Chosen { button, input } => (button, input),
+        };
+        let Some(Modal::Ask(_, pending)) = self.modal.take() else {
+            return Task::none();
+        };
+        match pending {
+            Pending::Jobs(jobs) => match jobs.into_iter().nth(button) {
+                Some(job) => self.start(job),
+                None => Task::none(),
+            },
+            Pending::NewFolder(side) => self.make_folder(side, input.unwrap_or_default()),
+            Pending::Rename(side, from) => self.rename(side, from, input.unwrap_or_default()),
+        }
+    }
+
+    fn start(&mut self, job: Job) -> Task<Message> {
+        let tracker = Arc::new(Tracker::default());
+        self.modal = Some(Modal::Working(Working {
+            verb: job.verb(),
+            tracker: Arc::clone(&tracker),
+        }));
+        Task::perform(
+            fs::off_thread(move || ops::run(&job, &tracker)),
+            Message::JobDone,
+        )
+    }
+
+    /// Both panes read their folders again, as a job may have changed either, and the
+    /// active one says how it went.
+    fn job_done(&mut self, done: Result<(), String>) -> Task<Message> {
+        let mut report = None;
+        if let Some(Modal::Working(working)) = self.modal.take() {
+            let state = working.tracker.state();
+            let mut counted = format!("{}: {}", working.verb, state.done);
+            if state.skipped > 0 {
+                counted.push_str(&format!(", skipped: {}", state.skipped));
+            }
+            report = Some(counted);
+        }
+        for pane in &mut self.panes {
+            pane.clear_selection();
+        }
+        let tasks = Task::batch([
+            self.refresh(Side::Left, None),
+            self.refresh(Side::Right, None),
+        ]);
+        let pane = &mut self.panes[self.active.index()];
+        match (done, report) {
+            (Ok(()), Some(counted)) => pane.inform(counted),
+            (Ok(()), None) => {}
+            (Err(err), Some(counted)) => pane.notify(format!("{err}. {counted}")),
+            (Err(err), None) => pane.notify(err),
+        }
+        tasks
+    }
+
+    fn make_folder(&mut self, side: Side, name: String) -> Task<Message> {
+        let pane = &mut self.panes[side.index()];
+        let name = match entry_name(&name) {
+            Ok(name) => name,
+            Err(why) => {
+                pane.notify(why.to_owned());
+                return Task::none();
+            }
+        };
+        let location = pane.location().clone();
+        Task::perform(
+            fs::off_thread(move || {
+                location.backend.make_dir(&location.dir.join(&name))?;
+                Ok(name)
+            }),
+            move |made| Message::Changed(side, made),
+        )
+    }
+
+    fn rename(&mut self, side: Side, from: OsString, to: String) -> Task<Message> {
+        let pane = &mut self.panes[side.index()];
+        let to = match entry_name(&to) {
+            Ok(to) if to == from => return Task::none(),
+            // A rename onto a file that is there would replace it without a word.
+            Ok(to) if pane.holds(&to) => {
+                pane.notify(format!("{} is there already", to.display()));
+                return Task::none();
+            }
+            Ok(to) => to,
+            Err(why) => {
+                pane.notify(why.to_owned());
+                return Task::none();
+            }
+        };
+        let location = pane.location().clone();
+        Task::perform(
+            fs::off_thread(move || {
+                let dir = &location.dir;
+                location.backend.rename(&dir.join(&from), &dir.join(&to))?;
+                Ok(to)
+            }),
+            move |renamed| Message::Changed(side, renamed),
         )
     }
 }
@@ -176,26 +486,108 @@ impl App {
                 .view(self.active == side)
                 .map(move |message| Message::Pane(side, message))
         };
-        let content: Element<'_, Message> =
-            row![pane(Side::Left), pane(Side::Right)].spacing(1).into();
+        let panes = row![pane(Side::Left), pane(Side::Right)]
+            .spacing(1)
+            .height(Length::Fill);
+        let window = column![panes, bar()];
+        let content: Element<'_, Message> = match &self.modal {
+            None => window.into(),
+            Some(modal) => {
+                let over = match modal {
+                    Modal::Ask(dialog, _) => dialog.view().map(Message::Dialog),
+                    Modal::Working(working) => working.view(),
+                };
+                stack![window, opaque(center(over).style(theme::dim))].into()
+            }
+        };
         #[cfg(feature = "tasket")]
         let content = self.probe.wrap(content, Message::Probe);
         content
     }
 }
 
+#[cfg_attr(feature = "tasket", tasket_probe_macros::locate)]
+impl Working {
+    fn view(&self) -> Element<'_, Message> {
+        let state = self.tracker.state();
+        dialog::card(
+            column![
+                text("Working").size(18),
+                plain(state.current),
+                text(format!(
+                    "{}: {}, {} bytes",
+                    self.verb,
+                    state.done,
+                    pane::grouped(state.bytes)
+                )),
+                button(text("Cancel"))
+                    .style(button::secondary)
+                    .on_press(Message::CancelJob),
+            ]
+            .spacing(12)
+            .into(),
+        )
+    }
+}
+
+fn bar<'a>() -> Element<'a, Message> {
+    let buttons = row(BAR.iter().map(|(label, key)| {
+        here(
+            button(text(*label).size(13))
+                .style(button::secondary)
+                .padding([4.0, 12.0])
+                .on_press(Message::Key(Key::Named(*key), Modifiers::empty())),
+        )
+    }))
+    .spacing(6);
+    container(buttons)
+        .height(BAR_HEIGHT)
+        .width(Length::Fill)
+        .padding([0.0, 8.0])
+        .align_y(Vertical::Center)
+        .style(theme::strip)
+        .into()
+}
+
+/// `"notes.txt"` for one entry, `3 items` for more.
+fn described(entries: &[Entry]) -> String {
+    match entries {
+        [entry] => format!("\"{}\"", entry.name.display()),
+        _ => format!("{} items", entries.len()),
+    }
+}
+
+/// What the user typed as the name of one entry. A slash would make it a path, and one
+/// that starts with a slash would leave the pane's folder altogether.
+fn entry_name(typed: &str) -> Result<OsString, &'static str> {
+    let name = typed.trim();
+    if name.is_empty() {
+        Err("A name is needed")
+    } else if name.contains('/') || name == "." || name == ".." {
+        Err("That cannot be the name of a file or folder")
+    } else {
+        Ok(name.into())
+    }
+}
+
 /// A held key repeats only where that moves the cursor: Enter held a moment too long
-/// must not open a file a dozen times.
-fn pressed(event: keyboard::Event) -> Option<Message> {
-    let keyboard::Event::KeyPressed {
+/// must not open a file a dozen times. Keys a widget took for itself, as a field does
+/// with what is typed into it, are not the panes'. Escape is the exception: a field
+/// takes it to let go of the keys, and the dialog around it must close all the same.
+fn key_pressed(event: Event, status: event::Status, _window: window::Id) -> Option<Message> {
+    let Event::Keyboard(keyboard::Event::KeyPressed {
         key,
         modifiers,
         repeat,
         ..
-    } = event
+    }) = event
     else {
         return None;
     };
+    let escape = matches!(key, Key::Named(Named::Escape));
+    if status == event::Status::Captured && !escape {
+        return None;
+    }
     let moves = matches!(
         key,
         Key::Named(
@@ -203,4 +595,18 @@ fn pressed(event: keyboard::Event) -> Option<Message> {
         )
     );
     (!repeat || moves).then_some(Message::Key(key, modifiers))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_typed_name_is_one_entry_of_the_folder() {
+        assert_eq!(entry_name("  photos "), Ok("photos".into()));
+        assert!(entry_name("   ").is_err());
+        assert!(entry_name("a/b").is_err());
+        assert!(entry_name("/etc").is_err());
+        assert!(entry_name("..").is_err());
+    }
 }

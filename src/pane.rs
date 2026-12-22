@@ -18,6 +18,7 @@ use iced::{Element, Length, Task, Theme};
 
 use crate::fs::{self, Entry, Location};
 use crate::theme;
+use crate::ui::plain;
 
 const HEADER_HEIGHT: f32 = 28.0;
 const STRIP_HEIGHT: f32 = 24.0;
@@ -79,7 +80,13 @@ pub struct Pane {
     /// Tells the listing asked for last from one a newer request overtook.
     generation: u64,
     heading: Option<Heading>,
-    notice: Option<String>,
+    notice: Option<Notice>,
+}
+
+/// A line under the list, in place of the summary, until the next key or click.
+struct Notice {
+    text: String,
+    failed: bool,
 }
 
 /// A directory being read; the pane shows it once the listing is in, and stays where it
@@ -114,9 +121,61 @@ impl Pane {
         &self.location
     }
 
-    /// Shows `notice` under the list until the next key or click.
-    pub fn notify(&mut self, notice: String) {
-        self.notice = Some(notice);
+    /// Says under the list that something failed.
+    pub fn notify(&mut self, text: String) {
+        self.notice = Some(Notice { text, failed: true });
+    }
+
+    /// Says under the list what was done.
+    pub fn inform(&mut self, text: String) {
+        self.notice = Some(Notice {
+            text,
+            failed: false,
+        });
+    }
+
+    /// What an operation acts on: the selection, or the row under the cursor when
+    /// nothing is selected. Never the `..` row.
+    pub fn marked(&self) -> Vec<Entry> {
+        if self.selected.is_empty() {
+            return self.cursor_entry().cloned().into_iter().collect();
+        }
+        self.entries
+            .iter()
+            .filter(|entry| self.selected.contains(&entry.name))
+            .cloned()
+            .collect()
+    }
+
+    pub fn cursor_entry(&self) -> Option<&Entry> {
+        self.entry_at(self.cursor)
+    }
+
+    pub fn holds(&self, name: &OsStr) -> bool {
+        self.row_of(name).is_some()
+    }
+
+    /// How many of `entries` have a namesake in this pane.
+    pub fn count_held(&self, entries: &[Entry]) -> usize {
+        let names: HashSet<&OsStr> = self
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_os_str())
+            .collect();
+        entries
+            .iter()
+            .filter(|entry| names.contains(entry.name.as_os_str()))
+            .count()
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
+    }
+
+    /// Reads the directory again, with the cursor on `focus`, or left where it is.
+    pub fn refresh(&mut self, focus: Option<OsString>) -> Task<Message> {
+        let focus = focus.or_else(|| self.cursor_entry().map(|entry| entry.name.clone()));
+        self.go(self.location.clone(), focus, true)
     }
 
     /// The height the pane has to draw in, which decides how many rows fit.
@@ -146,7 +205,7 @@ impl Pane {
             }
             Message::Enter => self.enter(),
             Message::Parent => self.go_up(),
-            Message::Reload => Action::Run(self.reload()),
+            Message::Reload => Action::Run(self.refresh(None)),
             Message::Select { advance } => {
                 if let Some(name) = self.entry_at(self.cursor).map(|entry| entry.name.clone())
                     && !self.selected.remove(&name)
@@ -191,11 +250,6 @@ impl Pane {
         })
     }
 
-    fn reload(&mut self) -> Task<Message> {
-        let focus = self.entry_at(self.cursor).map(|entry| entry.name.clone());
-        self.go(self.location.clone(), focus, true)
-    }
-
     fn listed(&mut self, listing: Result<Vec<Entry>, String>) {
         let Some(heading) = self.heading.take() else {
             return;
@@ -203,7 +257,7 @@ impl Pane {
         let mut entries = match listing {
             Ok(entries) => entries,
             Err(err) => {
-                self.notice = Some(err);
+                self.notify(err);
                 return;
             }
         };
@@ -376,11 +430,14 @@ impl Pane {
             })
         });
         let footer = strip(match &self.notice {
-            Some(notice) => plain(notice.as_str())
-                .style(|theme: &Theme| text::Style {
-                    color: Some(theme::failure(theme)),
-                })
-                .into(),
+            Some(notice) => {
+                let failed = notice.failed;
+                plain(notice.text.as_str())
+                    .style(move |theme: &Theme| text::Style {
+                        color: failed.then(|| theme::failure(theme)),
+                    })
+                    .into()
+            }
             None => plain(self.summary()).into(),
         });
         column![header, titles, list, footer].into()
@@ -427,11 +484,6 @@ impl Pane {
     }
 }
 
-/// One line of text that is cut where its cell ends.
-fn plain<'a>(content: impl text::IntoFragment<'a>) -> text::Text<'a> {
-    text(content).wrapping(text::Wrapping::None)
-}
-
 fn strip<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
     container(content)
         .height(STRIP_HEIGHT)
@@ -444,7 +496,7 @@ fn strip<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
 }
 
 /// `1234567` as `1 234 567`.
-fn grouped(number: u64) -> String {
+pub fn grouped(number: u64) -> String {
     let digits = number.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {
@@ -470,6 +522,7 @@ mod tests {
         Entry {
             name: name.into(),
             is_dir,
+            is_link: false,
             size: 10,
             modified: None,
         }
@@ -609,7 +662,11 @@ mod tests {
         });
         assert_eq!(pane.location.dir, PathBuf::from("/home/user"));
         assert_eq!(names(&pane), ["locked"]);
-        assert_eq!(pane.notice.as_deref(), Some("Permission denied"));
+        let notice = pane.notice.as_ref().unwrap();
+        assert_eq!(
+            (notice.text.as_str(), notice.failed),
+            ("Permission denied", true)
+        );
     }
 
     #[test]

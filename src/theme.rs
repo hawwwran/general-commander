@@ -51,6 +51,35 @@ pub fn row(theme: &Theme, cursor: bool, active: bool) -> container::Style {
     }
 }
 
+/// The box of a dialog.
+pub fn card(theme: &Theme) -> container::Style {
+    let palette = theme.extended_palette();
+    container::Style {
+        background: Some(palette.background.base.color.into()),
+        text_color: Some(palette.background.base.text),
+        border: Border {
+            color: palette.background.strong.color,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// What lies over the window while a dialog is up.
+pub fn dim(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(
+            Color {
+                a: 0.35,
+                ..Color::BLACK
+            }
+            .into(),
+        ),
+        ..container::Style::default()
+    }
+}
+
 /// The text of a selected row.
 pub fn selected(theme: &Theme) -> Color {
     theme.extended_palette().danger.base.color
