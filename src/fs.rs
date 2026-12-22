@@ -8,7 +8,7 @@ pub mod local;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -103,6 +103,32 @@ impl Location {
         self.at(self.dir.join(name))
     }
 
+    /// The directory a path typed by the user names: one from the root, or one from
+    /// this directory. On the local disk `~` is the home directory. `.` and `..` are
+    /// worked out from the text, as a shell does, and not asked of the disk.
+    pub fn typed(&self, typed: &str) -> Option<Self> {
+        if typed.is_empty() {
+            return None;
+        }
+        let mut path = PathBuf::from(typed);
+        if self.is_local()
+            && let Ok(below_home) = path.strip_prefix("~")
+        {
+            path = std::env::home_dir()?.join(below_home);
+        }
+        let mut dir = PathBuf::new();
+        for component in self.dir.join(path).components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    dir.pop();
+                }
+                named => dir.push(named),
+            }
+        }
+        Some(self.at(dir))
+    }
+
     pub fn same_tree(&self, other: &Self) -> bool {
         self.backend.label() == other.backend.label()
     }
@@ -137,5 +163,47 @@ pub async fn off_thread<T: Send + 'static>(
     match tokio::task::spawn_blocking(work).await {
         Ok(done) => done.map_err(|err| err.to_string()),
         Err(err) => Err(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn typed(from: &str, typed: &str) -> Option<PathBuf> {
+        Location::local(from.into())
+            .typed(typed)
+            .map(|location| location.dir)
+    }
+
+    #[test]
+    fn a_typed_path_is_from_the_root_or_from_the_folder_shown() {
+        let at = |path: &str| Some(PathBuf::from(path));
+        assert_eq!(typed("/home/user", "/etc/ssh"), at("/etc/ssh"));
+        assert_eq!(
+            typed("/home/user", "docs/letters/"),
+            at("/home/user/docs/letters")
+        );
+        assert_eq!(typed("/home/user", "../other/./x"), at("/home/other/x"));
+        assert_eq!(typed("/home/user", "../../../.."), at("/"));
+        assert_eq!(typed("/home/user", ""), None);
+    }
+
+    #[test]
+    fn a_tilde_is_the_home_folder_on_the_local_disk_only() {
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(typed("/etc", "~"), Some(home.clone()));
+        assert_eq!(typed("/etc", "~/docs"), Some(home.join("docs")));
+        assert_eq!(typed("/etc", "~user"), Some(PathBuf::from("/etc/~user")));
+
+        let server = ftp::fake::FakeServer::start();
+        let remote = Location {
+            backend: Arc::new(server.connect()),
+            dir: PathBuf::from("/pub"),
+        };
+        assert_eq!(
+            remote.typed("~/docs").unwrap().dir,
+            PathBuf::from("/pub/~/docs")
+        );
     }
 }

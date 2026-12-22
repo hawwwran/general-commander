@@ -13,10 +13,11 @@ use std::time::SystemTime;
 use chrono::{DateTime, Local};
 use iced::alignment::{Horizontal, Vertical};
 use iced::mouse::ScrollDelta;
-use iced::widget::{column, container, mouse_area, row, text};
-use iced::{Element, Length, Task, Theme};
+use iced::widget::{Id, button, column, container, mouse_area, operation, row, text, text_input};
+use iced::{Element, Length, Padding, Task, Theme, mouse};
 
 use crate::fs::{self, Entry, Location};
+use crate::icon;
 use crate::theme;
 use crate::ui::plain;
 
@@ -33,6 +34,9 @@ const ROW_PADDING: [f32; 2] = [0.0, 8.0];
 const SIDE_PADDING: [f32; 2] = [0.0, 12.0];
 const COLUMN_GAP: f32 = 12.0;
 const SMALL: f32 = 12.0;
+const PATH_FIELD_PADDING: [f32; 2] = [3.0, 7.0];
+/// Around the picture on the button that copies the path.
+const COPY_PADDING: f32 = 5.0;
 /// What a pane draws above and under its list.
 const AROUND_LIST: f32 = HEADER_HEIGHT + TITLES_HEIGHT + FOOTER_HEIGHT + 2.0 * DIVIDER;
 /// Rows a notch of the mouse wheel moves the list by.
@@ -56,6 +60,11 @@ pub enum Message {
     Opened(usize),
     /// Rows to scroll by, positive towards the top of the list.
     Scrolled(f32),
+    /// The path in the header becomes a field to type in.
+    EditPath,
+    PathTyped(String),
+    PathSubmitted,
+    CopyPath,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -89,6 +98,9 @@ pub struct Pane {
     generation: u64,
     heading: Option<Heading>,
     notice: Option<Notice>,
+    /// The path being typed in the header, while it is a field.
+    typed_path: Option<String>,
+    path_field: Id,
 }
 
 /// A line under the list, in place of the summary, until the next key or click.
@@ -120,6 +132,8 @@ impl Pane {
             generation: 0,
             heading: None,
             notice: None,
+            typed_path: None,
+            path_field: Id::unique(),
         };
         let task = pane.go(location, None, false);
         (pane, task)
@@ -145,6 +159,16 @@ impl Pane {
             text,
             failed: false,
         });
+    }
+
+    /// While it is, the keys are the field's and not the list's.
+    pub fn is_editing_path(&self) -> bool {
+        self.typed_path.is_some()
+    }
+
+    /// The header shows the folder again, and what was typed is gone.
+    pub fn drop_path_edit(&mut self) {
+        self.typed_path = None;
     }
 
     /// What an operation acts on: the selection, or the row under the cursor when
@@ -202,6 +226,16 @@ impl Pane {
         if !matches!(message, Message::Listed { .. } | Message::Scrolled(_)) {
             self.notice = None;
         }
+        // Anything done to the list ends the typing: the field no longer has the keys.
+        if !matches!(
+            message,
+            Message::Listed { .. }
+                | Message::Scrolled(_)
+                | Message::PathTyped(_)
+                | Message::PathSubmitted
+        ) {
+            self.typed_path = None;
+        }
         match message {
             Message::Listed {
                 generation,
@@ -241,6 +275,33 @@ impl Pane {
             Message::Scrolled(rows) => {
                 self.scroll(rows);
                 Action::None
+            }
+            Message::EditPath => {
+                self.typed_path = Some(self.location.dir.to_string_lossy().into_owned());
+                // Selected, so that typing or pasting replaces the path.
+                Action::Run(Task::batch([
+                    operation::focus(self.path_field.clone()),
+                    operation::select_all(self.path_field.clone()),
+                ]))
+            }
+            Message::PathTyped(typed) => {
+                if self.typed_path.is_some() {
+                    self.typed_path = Some(typed);
+                }
+                Action::None
+            }
+            Message::PathSubmitted => {
+                let typed = self.typed_path.take().unwrap_or_default();
+                match self.location.typed(&typed) {
+                    Some(location) if location.dir != self.location.dir => {
+                        Action::Run(self.go(location, None, false))
+                    }
+                    _ => Action::None,
+                }
+            }
+            Message::CopyPath => {
+                self.inform("Path copied".to_owned());
+                Action::Run(iced::clipboard::write(self.location.title()))
             }
         }
     }
@@ -412,22 +473,7 @@ impl Pane {
 #[cfg_attr(feature = "tasket", tasket_probe_macros::locate)]
 impl Pane {
     pub fn view(&self, active: bool) -> Element<'_, Message> {
-        let caution = self.location.backend.caution().unwrap_or_default();
-        let title = row![
-            plain(self.location.title())
-                .width(Length::Fill)
-                .style(move |theme: &Theme| text::Style {
-                    color: (!active).then(|| theme::muted(theme)),
-                }),
-            plain(caution)
-                .size(SMALL)
-                .style(|theme: &Theme| text::Style {
-                    color: Some(theme::failure(theme)),
-                }),
-        ]
-        .spacing(COLUMN_GAP)
-        .align_y(Vertical::Center);
-        let header = band(HEADER_HEIGHT, title.into());
+        let header = self.header(active);
         let column_title = |title| plain(title).size(SMALL).style(quiet);
         let titles = band(
             TITLES_HEIGHT,
@@ -472,6 +518,70 @@ impl Pane {
             },
         );
         column![header, titles, divider(), list, divider(), footer].into()
+    }
+
+    /// The path, which a click turns into a field, and the button that copies it.
+    fn header(&self, active: bool) -> Element<'_, Message> {
+        let path: Element<'_, Message> = match &self.typed_path {
+            Some(typed) => {
+                let field = text_input("", typed)
+                    .id(self.path_field.clone())
+                    .padding(PATH_FIELD_PADDING)
+                    .style(theme::field)
+                    .on_input(Message::PathTyped)
+                    .on_submit(Message::PathSubmitted);
+                if self.location.is_local() {
+                    field.into()
+                } else {
+                    // What the field holds is a path of this server.
+                    row![plain(self.location.backend.label()), field]
+                        .spacing(6)
+                        .align_y(Vertical::Center)
+                        .into()
+                }
+            }
+            None => mouse_area(plain(self.location.title()).width(Length::Fill).style(
+                move |theme: &Theme| text::Style {
+                    color: (!active).then(|| theme::muted(theme)),
+                },
+            ))
+            .interaction(mouse::Interaction::Text)
+            .on_press(Message::EditPath)
+            .into(),
+        };
+        let caution = self.location.backend.caution().unwrap_or_default();
+        let caution = plain(caution)
+            .size(SMALL)
+            .style(|theme: &Theme| text::Style {
+                color: Some(theme::failure(theme)),
+            });
+        let copy = button(icon::copy())
+            .padding(COPY_PADDING)
+            .style(theme::quiet_button)
+            .on_press(Message::CopyPath);
+        // The field's frame and padding take the room the header leaves before the
+        // path, so that the path stays where it is when the field comes.
+        let before = if self.typed_path.is_some() && self.location.is_local() {
+            SIDE_PADDING[1] - PATH_FIELD_PADDING[1] - 1.0
+        } else {
+            SIDE_PADDING[1]
+        };
+        container(
+            row![path, caution, copy]
+                .spacing(COLUMN_GAP)
+                .align_y(Vertical::Center),
+        )
+        .height(HEADER_HEIGHT)
+        .width(Length::Fill)
+        .padding(Padding {
+            left: before,
+            // The picture ends where the columns under it do.
+            right: SIDE_PADDING[1] - COPY_PADDING,
+            ..Padding::ZERO
+        })
+        .align_y(Vertical::Center)
+        .clip(true)
+        .into()
     }
 
     fn row(&self, index: usize, active: bool) -> Element<'_, Message> {
@@ -728,6 +838,49 @@ mod tests {
             (notice.text.as_str(), notice.failed),
             ("Permission denied", true)
         );
+    }
+
+    #[test]
+    fn a_typed_path_is_gone_to_and_one_that_cannot_be_read_is_not() {
+        let (mut pane, _) = Pane::new(Location::local("/home/user".into()));
+        listed(&mut pane, vec![entry("docs", true)]);
+        pane.update(Message::EditPath);
+        assert_eq!(pane.typed_path.as_deref(), Some("/home/user"));
+        pane.update(Message::PathTyped("docs/../../other".into()));
+        assert!(matches!(
+            pane.update(Message::PathSubmitted),
+            Action::Run(_)
+        ));
+        assert!(!pane.is_editing_path());
+        listed(&mut pane, vec![]);
+        assert_eq!(pane.location.dir, PathBuf::from("/home/other"));
+
+        pane.update(Message::EditPath);
+        pane.update(Message::PathTyped("/nowhere".into()));
+        pane.update(Message::PathSubmitted);
+        let generation = pane.generation;
+        pane.update(Message::Listed {
+            generation,
+            listing: Err("No such file or directory".into()),
+        });
+        assert_eq!(pane.location.dir, PathBuf::from("/home/other"));
+        assert!(pane.notice.as_ref().unwrap().failed);
+    }
+
+    #[test]
+    fn the_path_shown_typed_again_reads_nothing_and_the_list_ends_the_typing() {
+        let (mut pane, _) = Pane::new(Location::local("/home/user".into()));
+        listed(&mut pane, vec![entry("docs", true)]);
+        pane.update(Message::EditPath);
+        pane.update(Message::PathTyped("/home/user/".into()));
+        assert!(matches!(pane.update(Message::PathSubmitted), Action::None));
+        assert!(!pane.is_editing_path());
+
+        pane.update(Message::EditPath);
+        pane.update(Message::Move(Motion::Down));
+        assert!(!pane.is_editing_path());
+        pane.update(Message::PathTyped("/late".into()));
+        assert!(!pane.is_editing_path(), "the field is gone");
     }
 
     #[test]

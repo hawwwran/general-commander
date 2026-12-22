@@ -7,6 +7,7 @@ mod dialog;
 mod editor;
 mod edits;
 mod fs;
+mod icon;
 mod launcher;
 mod netrc;
 mod ops;

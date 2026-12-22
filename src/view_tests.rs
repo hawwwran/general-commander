@@ -570,3 +570,63 @@ fn a_window_with_folders_files_a_selection_and_tabs() {
     let mut ui = screen(&app);
     assert!(ui.find("Selected: 2, 483 347 bytes").is_ok());
 }
+
+#[test]
+fn while_a_path_is_typed_the_keys_do_not_reach_the_list() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    fs::write(left.path().join("a.txt"), b"content").unwrap();
+    let mut app = app(&left, &right);
+    key(&mut app, Named::ArrowDown);
+    let shown = left.path().display().to_string();
+
+    ctrl(&mut app, "l");
+    app.tell_pane(
+        Side::Left,
+        pane::Message::PathTyped("/somewhere/else".into()),
+    );
+    keep(&app, "path-typed");
+    // What the field does not take for itself: without it Delete would ask to delete.
+    for named in [Named::F8, Named::Delete, Named::Tab, Named::F5] {
+        key(&mut app, named);
+    }
+    assert!(screen(&app).find("Move \"a.txt\" to the trash?").is_err());
+    assert!(
+        screen(&app).find(shown.as_str()).is_err(),
+        "the field is still up"
+    );
+
+    key(&mut app, Named::Escape);
+    assert!(screen(&app).find(shown.as_str()).is_ok());
+    key(&mut app, Named::F8);
+    assert!(screen(&app).find("Move \"a.txt\" to the trash?").is_ok());
+}
+
+#[test]
+fn a_click_on_the_bar_or_the_other_side_ends_the_typing() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    fs::write(left.path().join("a.txt"), b"content").unwrap();
+    let mut app = app(&left, &right);
+    key(&mut app, Named::ArrowDown);
+
+    ctrl(&mut app, "l");
+    let _ = app.update(Message::Bar(Key::Named(Named::F8), Modifiers::empty()));
+    assert!(screen(&app).find("Move \"a.txt\" to the trash?").is_ok());
+    key(&mut app, Named::Escape);
+
+    ctrl(&mut app, "l");
+    app.tell_pane(Side::Right, pane::Message::EditPath);
+    key(&mut app, Named::Escape);
+    key(&mut app, Named::F8);
+    assert!(
+        screen(&app).find("Move \"a.txt\" to the trash?").is_err(),
+        "the keys go to the side that was clicked"
+    );
+}
+
+#[test]
+fn the_copy_button_says_that_the_path_is_copied() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    let mut app = app(&left, &right);
+    app.tell_pane(Side::Right, pane::Message::CopyPath);
+    assert!(screen(&app).find("Path copied").is_ok());
+}

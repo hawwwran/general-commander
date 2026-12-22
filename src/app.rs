@@ -82,6 +82,8 @@ impl Side {
 pub enum Message {
     Pane(Side, tabs::Message),
     Key(Key, Modifiers),
+    /// A click on the bar, which stands for the key.
+    Bar(Key, Modifiers),
     WindowOpened(window::Id),
     Resized(Size),
     Launched(Side, Result<(), String>),
@@ -274,10 +276,17 @@ impl App {
             Message::Pane(side, message) => {
                 if message.is_click() {
                     self.active = side;
+                    self.panes[side.other().index()]
+                        .current_mut()
+                        .drop_path_edit();
                 }
                 self.tabs(side, message)
             }
             Message::Key(key, modifiers) => self.key(&key, modifiers),
+            Message::Bar(key, modifiers) => {
+                self.drop_path_edits();
+                self.key(&key, modifiers)
+            }
             Message::WindowOpened(id) => window::size(id).map(Message::Resized),
             Message::Resized(size) => {
                 self.window_height = size.height;
@@ -369,6 +378,18 @@ impl App {
             }
             None => {}
         }
+        // A path is being typed: the field took the keys it knows, and the others,
+        // Delete and F8 among them, must not reach the list behind it.
+        if self
+            .panes
+            .iter()
+            .any(|tabs| tabs.current().is_editing_path())
+        {
+            if matches!(key, Key::Named(Named::Escape)) {
+                self.drop_path_edits();
+            }
+            return Task::none();
+        }
         let message = match key.as_ref() {
             Key::Named(Named::Tab) if modifiers.command() => {
                 let forward = !modifiers.shift();
@@ -400,6 +421,7 @@ impl App {
             Key::Named(Named::Insert) => pane::Message::Select { advance: true },
             Key::Named(Named::Space) => pane::Message::Select { advance: false },
             Key::Character("r" | "R") if modifiers.command() => pane::Message::Reload,
+            Key::Character("l" | "L") if modifiers.command() => pane::Message::EditPath,
             Key::Character("f" | "F") if modifiers.command() => return self.ask_connect(),
             Key::Character("d" | "D") if modifiers.command() => {
                 return self.on_tabs(Tabs::disconnect);
@@ -417,7 +439,8 @@ impl App {
 
     #[cfg(test)]
     pub fn tell_pane(&mut self, side: Side, message: pane::Message) {
-        let _ = self.pane(side, message);
+        let message = self.panes[side.index()].to_current(message);
+        let _ = self.update(Message::Pane(side, message));
     }
 
     fn tabs(&mut self, side: Side, message: tabs::Message) -> Task<Message> {
@@ -602,7 +625,15 @@ impl App {
         }
     }
 
+    fn drop_path_edits(&mut self) {
+        for tabs in &mut self.panes {
+            tabs.current_mut().drop_path_edit();
+        }
+    }
+
     fn ask(&mut self, dialog: Dialog, pending: Pending) -> Task<Message> {
+        // A dialog an answer from a server brings up takes the keys from the field.
+        self.drop_path_edits();
         let opened = dialog.opened();
         self.modal = Some(Modal::Ask(dialog, pending));
         opened
@@ -1062,7 +1093,7 @@ fn bar<'a>() -> Element<'a, Message> {
                 button(label)
                     .style(theme::quiet_button)
                     .padding([5.0, 8.0])
-                    .on_press(Message::Key(key, modifiers)),
+                    .on_press(Message::Bar(key, modifiers)),
             )
         }))
     .spacing(2);

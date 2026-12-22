@@ -15,6 +15,7 @@ Each side has tabs. The window follows the desktop's light or dark setting.
 | Backspace | The parent folder |
 | Insert, Space | Select (Insert moves on) |
 | Ctrl+R | Read the folder again |
+| Ctrl+L, a click on the path | Type the path of the folder to show; Enter goes there, Escape leaves it |
 | F3 | View the file: text, raw characters or hex (1, 2, 3 switch) |
 | F4 | Edit the file in an editor outside the app |
 | F5 | Copy to the other pane |

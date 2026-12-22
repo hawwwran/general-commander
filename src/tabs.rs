@@ -40,7 +40,10 @@ impl Message {
         match self {
             Self::Pane(_, message) => matches!(
                 message,
-                pane::Message::Pressed(_) | pane::Message::Opened(_)
+                pane::Message::Pressed(_)
+                    | pane::Message::Opened(_)
+                    | pane::Message::EditPath
+                    | pane::Message::CopyPath
             ),
             Self::Chosen(_) | Self::Closed(_) | Self::Added => true,
         }
@@ -116,7 +119,8 @@ impl Tabs {
 
     /// A new tab next to the one shown, on the same folder.
     pub fn add(&mut self) -> Task<Message> {
-        let tab = &self.tabs[self.shown];
+        let tab = &mut self.tabs[self.shown];
+        tab.pane.drop_path_edit();
         let location = tab.pane.location().clone();
         let local_before = tab.local_before.clone();
         self.shown += 1;
@@ -202,6 +206,7 @@ impl Tabs {
         if index >= self.tabs.len() || index == self.shown {
             return Task::none();
         }
+        self.tabs[self.shown].pane.drop_path_edit();
         self.shown = index;
         self.refresh(None)
     }
