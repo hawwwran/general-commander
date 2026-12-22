@@ -18,12 +18,14 @@ use iced::{Element, Length, Size, Subscription, Task, window};
 use crate::connect::{self, Plan};
 use crate::dialog::{self, Dialog};
 use crate::editor;
+use crate::edits::{Edits, Upload};
 use crate::fs::ftp::{Failure, Security};
 use crate::fs::{self, Entry, Location};
 use crate::launcher;
 use crate::netrc::Netrc;
 use crate::ops::{self, Existing, Job, Tracker, Transfer};
 use crate::pane::{self, Motion, Pane};
+use crate::scratch;
 use crate::theme;
 use crate::ui::{here, plain};
 use crate::viewer::{self, Viewer};
@@ -31,6 +33,8 @@ use crate::viewer::{self, Viewer};
 const BAR_HEIGHT: f32 = 36.0;
 /// How often the progress of a job is drawn again.
 const TICK: Duration = Duration::from_millis(150);
+/// How often the copies of remote files in the editor are looked at for a save.
+const EDITS_TICK: Duration = Duration::from_secs(1);
 
 /// The bar under the panes: what its buttons say and the key each one stands for.
 const BAR: [(&str, Named); 6] = [
@@ -82,6 +86,11 @@ pub enum Message {
     /// The login the attempt of that number ended with.
     Connected(u64, Result<Location, Failure>),
     CancelConnect,
+    /// The remote file being waited for is on the local disk, or is not.
+    Fetched(Result<(), String>),
+    EditsTick,
+    /// A file saved in the editor is back in its folder on the server, or is not.
+    Uploaded(String, Result<Location, String>),
     Tick,
     #[cfg(feature = "tasket")]
     Probe(tasket_probe::Message),
@@ -109,6 +118,30 @@ enum Pending {
     Unencrypted(Side, Plan),
 }
 
+/// A remote file being copied to the local disk, and what it is wanted for.
+#[derive(Clone)]
+struct Fetch {
+    then: Then,
+    side: Side,
+    /// The folder the file is in.
+    home: Location,
+    remote: PathBuf,
+    copy: PathBuf,
+}
+
+impl Fetch {
+    fn run(&self, tracker: &Tracker) -> std::io::Result<()> {
+        ops::fetch(&*self.home.backend, &self.remote, &self.copy, tracker)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Then {
+    View,
+    Edit,
+    Open,
+}
+
 struct Connecting {
     /// Tells this login from one the user gave up on, which may still answer.
     attempt: u64,
@@ -120,6 +153,8 @@ struct Connecting {
 struct Working {
     verb: &'static str,
     tracker: Arc<Tracker>,
+    /// For a download of one file, in place of a job: what it is and what it is for.
+    fetch: Option<Fetch>,
 }
 
 pub struct App {
@@ -132,6 +167,7 @@ pub struct App {
     connect_attempts: u64,
     /// The `.netrc` the logins are read from, each time a connection is asked for.
     netrc: Option<PathBuf>,
+    edits: Edits,
     #[cfg(feature = "tasket")]
     probe: tasket_probe::Probe,
 }
@@ -176,6 +212,7 @@ impl App {
             local_before: [None, None],
             connect_attempts: 0,
             netrc: None,
+            edits: Edits::default(),
             #[cfg(feature = "tasket")]
             probe: tasket_probe::Probe::new(),
         }
@@ -191,6 +228,9 @@ impl App {
         ];
         if matches!(self.modal, Some(Modal::Working(_))) {
             subscriptions.push(iced::time::every(TICK).map(|_| Message::Tick));
+        }
+        if !self.edits.is_empty() {
+            subscriptions.push(iced::time::every(EDITS_TICK).map(|_| Message::EditsTick));
         }
         #[cfg(feature = "tasket")]
         subscriptions.push(self.probe.subscription().map(Message::Probe));
@@ -262,6 +302,9 @@ impl App {
                 }
                 Task::none()
             }
+            Message::Fetched(fetched) => self.fetched(fetched),
+            Message::EditsTick => Task::batch(self.edits.saved().into_iter().map(upload)),
+            Message::Uploaded(name, uploaded) => self.uploaded(name, uploaded),
             Message::Tick => Task::none(),
             #[cfg(feature = "tasket")]
             Message::Probe(message) => self.probe.update(message).map(Message::Probe),
@@ -343,15 +386,117 @@ impl App {
     }
 
     fn launch(&mut self, side: Side, path: PathBuf) -> Task<Message> {
+        match self.panes[side.index()]
+            .location()
+            .backend
+            .local_path(&path)
+        {
+            Some(local) => open_file(side, local),
+            None => self.fetch(side, path, Then::Open),
+        }
+    }
+
+    /// Copies a remote file to the local disk, for what works on local files only.
+    fn fetch(&mut self, side: Side, remote: PathBuf, then: Then) -> Task<Message> {
         let pane = &mut self.panes[side.index()];
-        let Some(local) = pane.location().backend.local_path(&path) else {
-            pane.notify("Files of this location cannot be opened".to_owned());
+        let copy = match scratch::file(remote.file_name().unwrap_or_default()) {
+            Ok(copy) => copy,
+            Err(err) => {
+                pane.notify(err.to_string());
+                return Task::none();
+            }
+        };
+        let fetch = Fetch {
+            then,
+            side,
+            home: pane.location().clone(),
+            remote,
+            copy,
+        };
+        let tracker = Arc::new(Tracker::default());
+        self.modal = Some(Modal::Working(Working {
+            verb: "Downloaded",
+            tracker: Arc::clone(&tracker),
+            fetch: Some(fetch.clone()),
+        }));
+        Task::perform(
+            fs::off_thread(move || fetch.run(&tracker)),
+            Message::Fetched,
+        )
+    }
+
+    /// Does on the calling thread what the task of a download does.
+    #[cfg(test)]
+    pub fn finish_fetch(&mut self) {
+        let Some(Modal::Working(working)) = &self.modal else {
+            panic!("nothing is being downloaded");
+        };
+        let fetch = working.fetch.clone().expect("a download, not a job");
+        let fetched = fetch.run(&working.tracker).map_err(|err| err.to_string());
+        let _ = self.update(Message::Fetched(fetched));
+    }
+
+    fn fetched(&mut self, fetched: Result<(), String>) -> Task<Message> {
+        let downloading = matches!(
+            &self.modal,
+            Some(Modal::Working(working)) if working.fetch.is_some()
+        );
+        let Some(Modal::Working(Working {
+            fetch: Some(fetch), ..
+        })) = self.modal.take_if(|_| downloading)
+        else {
             return Task::none();
         };
-        Task::perform(
-            fs::off_thread(move || launcher::open(&local)),
-            move |launched| Message::Launched(side, launched),
-        )
+        let Fetch {
+            then,
+            side,
+            home,
+            remote,
+            copy,
+        } = fetch;
+        if let Err(err) = fetched {
+            scratch::discard(&copy);
+            self.panes[side.index()].notify(err);
+            return Task::none();
+        }
+        match then {
+            Then::View => {
+                let title = format!("{}{}", home.backend.label(), remote.display());
+                self.show(title, copy)
+            }
+            Then::Open => open_file(side, copy),
+            Then::Edit => {
+                self.edits.watch(copy.clone(), home, remote);
+                edit_file(side, copy)
+            }
+        }
+    }
+
+    fn uploaded(&mut self, name: String, uploaded: Result<Location, String>) -> Task<Message> {
+        let home = match uploaded {
+            Ok(home) => home,
+            Err(err) => {
+                let pane = &mut self.panes[self.active.index()];
+                pane.notify(format!("{name} was not uploaded: {err}"));
+                return Task::none();
+            }
+        };
+        let mut tasks = Vec::new();
+        for side in [Side::Left, Side::Right] {
+            let pane = &mut self.panes[side.index()];
+            let shown = pane.location();
+            if shown.same_tree(&home) && shown.dir == home.dir {
+                pane.inform(format!("Uploaded: {name}"));
+                tasks.push(self.refresh(side, None));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn show(&mut self, title: String, local: PathBuf) -> Task<Message> {
+        let (viewer, task) = Viewer::open(title, local, self.window_height);
+        self.modal = Some(Modal::Viewing(Box::new(viewer)));
+        task.map(Message::Viewer)
     }
 
     /// F3: the file under the cursor, whatever is selected.
@@ -361,17 +506,14 @@ impl App {
             return Task::none();
         };
         let path = pane.location().dir.join(&entry.name);
-        let Some(local) = pane.location().backend.local_path(&path) else {
-            pane.notify("Files of this location cannot be viewed".to_owned());
-            return Task::none();
-        };
-        let title = format!("{}{}", pane.location().backend.label(), path.display());
-        let (viewer, task) = Viewer::open(title, local, self.window_height);
-        self.modal = Some(Modal::Viewing(Box::new(viewer)));
-        task.map(Message::Viewer)
+        match pane.location().backend.local_path(&path) {
+            Some(local) => self.show(path.display().to_string(), local),
+            None => self.fetch(self.active, path, Then::View),
+        }
     }
 
-    /// F4: the file under the cursor, in the user's editor.
+    /// F4: the file under the cursor, in the user's editor. A remote file is edited as
+    /// a local copy, which goes back to the server each time it is saved.
     fn edit_file(&mut self) -> Task<Message> {
         let side = self.active;
         let pane = &mut self.panes[side.index()];
@@ -379,14 +521,10 @@ impl App {
             return Task::none();
         };
         let path = pane.location().dir.join(&entry.name);
-        let Some(local) = pane.location().backend.local_path(&path) else {
-            pane.notify("Files of this location cannot be edited".to_owned());
-            return Task::none();
-        };
-        Task::perform(
-            fs::off_thread(move || editor::open(&local)),
-            move |started| Message::Launched(side, started),
-        )
+        match pane.location().backend.local_path(&path) {
+            Some(local) => edit_file(side, local),
+            None => self.fetch(side, path, Then::Edit),
+        }
     }
 
     fn viewer_did(&mut self, action: viewer::Action) -> Task<Message> {
@@ -639,6 +777,7 @@ impl App {
         self.modal = Some(Modal::Working(Working {
             verb: job.verb(),
             tracker: Arc::clone(&tracker),
+            fetch: None,
         }));
         Task::perform(
             fs::off_thread(move || ops::run(&job, &tracker)),
@@ -791,6 +930,27 @@ impl Connecting {
             .into(),
         )
     }
+}
+
+fn open_file(side: Side, local: PathBuf) -> Task<Message> {
+    Task::perform(
+        fs::off_thread(move || launcher::open(&local)),
+        move |launched| Message::Launched(side, launched),
+    )
+}
+
+fn edit_file(side: Side, local: PathBuf) -> Task<Message> {
+    Task::perform(
+        fs::off_thread(move || editor::open(&local)),
+        move |started| Message::Launched(side, started),
+    )
+}
+
+fn upload(upload: Upload) -> Task<Message> {
+    let name = upload.name();
+    Task::perform(fs::off_thread(move || upload.send()), move |uploaded| {
+        Message::Uploaded(name.clone(), uploaded)
+    })
 }
 
 fn bar<'a>() -> Element<'a, Message> {

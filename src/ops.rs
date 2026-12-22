@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use crate::fs::{Backend, Entry, Location};
+use crate::scratch;
 
 /// What happens to a file that is at the target already.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,12 +334,28 @@ impl<'a> Mover<'a> {
                 }
                 read
             }
-            (None, None) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Copying between two remote locations is not supported",
-            )),
+            // From server to server by way of the local disk: a server sends a file to
+            // this side only.
+            (None, None) => {
+                let held = scratch::file(source.file_name().unwrap_or_default())?;
+                let copied = fetch(self.from, source, &held, self.tracker)
+                    .and_then(|()| File::open(&held))
+                    .and_then(|mut file| self.to.write(target, &mut file, &mut moved));
+                scratch::discard(&held);
+                if copied.is_err() && fresh {
+                    let _ = self.to.remove_file(target);
+                }
+                copied
+            }
         }
     }
+}
+
+/// Copies a file of a backend to `to` on the local disk, which blocks.
+pub fn fetch(from: &dyn Backend, path: &Path, to: &Path, tracker: &Tracker) -> io::Result<()> {
+    tracker.on(path)?;
+    let mut file = File::create(to)?;
+    from.read(path, &mut file, &mut |bytes| tracker.moved(bytes))
 }
 
 fn in_the_way(target: &Path, what: &str) -> io::Error {
@@ -508,6 +525,23 @@ mod tests {
         assert_eq!(text(back.path().join("a.txt")), "alpha");
         assert_eq!(text(back.path().join("sub/b.txt")), "beta");
         assert!(there.backend.list(&there.dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_tree_goes_from_one_server_to_another() {
+        let (one, other) = (FakeServer::start(), FakeServer::start());
+        tree(one.root());
+        let at = |server: &FakeServer| Location {
+            backend: Arc::new(server.connect()),
+            dir: "/".into(),
+        };
+        let tracker = Tracker::default();
+        let job = Job::Copy(transfer(at(&one), at(&other), Existing::Skip));
+        run(&job, &tracker).unwrap();
+        assert_eq!(text(other.root().join("a.txt")), "alpha");
+        assert_eq!(text(other.root().join("sub/deep/c.txt")), "gamma");
+        assert_eq!(text(one.root().join("a.txt")), "alpha");
+        assert_eq!(tracker.state().done, 3);
     }
 
     #[test]

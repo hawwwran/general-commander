@@ -376,3 +376,52 @@ fn an_address_that_cannot_be_is_said_under_the_pane() {
             .is_ok()
     );
 }
+
+/// An app whose left pane shows the server's `/`.
+fn app_on(server: &FakeServer, right: &TestDir) -> App {
+    let there = Location {
+        backend: Arc::new(server.connect()),
+        dir: "/".into(),
+    };
+    let mut app = App::showing(there.clone(), Location::local(right.path().to_owned()));
+    listed(&mut app, Side::Left, 1, &there);
+    listed(
+        &mut app,
+        Side::Right,
+        1,
+        &Location::local(right.path().to_owned()),
+    );
+    let _ = app.update(Message::Resized(WINDOW));
+    app
+}
+
+#[test]
+fn f3_shows_a_file_of_a_server() {
+    let (server, right) = (FakeServer::start(), TestDir::new());
+    fs::write(server.root().join("remote.txt"), "from the server\n").unwrap();
+    let mut app = app_on(&server, &right);
+
+    key(&mut app, Named::F3);
+    assert!(screen(&app).find("Working").is_ok());
+    app.finish_fetch();
+    app.viewer().expect("the viewer opens on the copy").settle();
+    keep(&app, "viewer-remote");
+    let mut ui = screen(&app);
+    assert!(ui.find("from the server").is_ok());
+    let title = format!("ftp://user@127.0.0.1:{}/remote.txt", server.account().port);
+    assert!(ui.find(title.as_str()).is_ok(), "{title} is not the title");
+}
+
+#[test]
+fn a_download_that_fails_says_so_under_the_pane() {
+    let (server, right) = (FakeServer::start(), TestDir::new());
+    fs::write(server.root().join("remote.txt"), "x").unwrap();
+    let mut app = app_on(&server, &right);
+    fs::remove_file(server.root().join("remote.txt")).unwrap();
+
+    key(&mut app, Named::F3);
+    app.finish_fetch();
+    assert!(app.viewer().is_none());
+    assert!(screen(&app).find("F5 Copy").is_ok());
+    assert!(screen(&app).find("Working").is_err());
+}

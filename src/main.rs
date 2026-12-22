@@ -5,11 +5,13 @@ mod config;
 mod connect;
 mod dialog;
 mod editor;
+mod edits;
 mod fs;
 mod launcher;
 mod netrc;
 mod ops;
 mod pane;
+mod scratch;
 mod spawn;
 #[cfg(test)]
 mod testdir;
@@ -26,6 +28,12 @@ use crate::app::App;
 const APP_ID: &str = "com.hawwwran.generalcommander";
 
 fn main() -> iced::Result {
+    let run = run();
+    scratch::clean();
+    run
+}
+
+fn run() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
         .title("General Commander")
         .subscription(App::subscription)
