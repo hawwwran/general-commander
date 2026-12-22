@@ -12,6 +12,7 @@ use iced_test::Simulator;
 
 use crate::app::{App, Message, Side};
 use crate::dialog;
+use crate::fs::archive::Archive;
 use crate::fs::ftp::{Failure, Ftp, Security, fake::FakeServer};
 use crate::fs::{Backend, Location, local::Local};
 use crate::ops::{self, Existing, Job, Transfer};
@@ -434,6 +435,61 @@ fn app_on(server: &FakeServer, right: &TestDir) -> App {
     );
     let _ = app.update(Message::Resized(WINDOW));
     app
+}
+
+#[test]
+fn enter_goes_into_an_archive_and_the_row_above_leads_out() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    crate::fs::archive::tests::zip(
+        &left.path().join("pack.zip"),
+        &[("inside.txt", "in the zip\n"), ("docs/note.txt", "a note")],
+    );
+    let folder = Location::local(left.path().to_owned());
+    let inside = Archive::at(&folder, "pack.zip".as_ref()).unwrap();
+    let mut app = app(&left, &right);
+
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::Enter);
+    listed(&mut app, Side::Left, 2, &inside);
+    keep(&app, "archive");
+    assert!(screen(&app).find("inside.txt").is_ok());
+    assert!(screen(&app).find("docs").is_ok());
+    let title = format!("{}/pack.zip/", left.path().display());
+    assert!(screen(&app).find(title.as_str()).is_ok(), "{title}");
+
+    // F3 shows a member, from a copy of it.
+    key(&mut app, Named::End);
+    key(&mut app, Named::F3);
+    app.finish_fetch();
+    app.viewer().expect("the viewer opens on the copy").settle();
+    assert!(screen(&app).find("in the zip").is_ok());
+    key(&mut app, Named::Escape);
+
+    // The row above the root leads back, to the archive's own row.
+    key(&mut app, Named::Home);
+    key(&mut app, Named::Enter);
+    listed(&mut app, Side::Left, 3, &folder);
+    assert!(screen(&app).find("pack.zip").is_ok());
+    key(&mut app, Named::F3);
+    assert!(app.viewer().is_some(), "the cursor is not on the archive");
+}
+
+#[test]
+fn ctrl_page_down_goes_into_an_archive_of_any_name() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    crate::fs::archive::tests::zip(&left.path().join("book.epub"), &[("chapter.xhtml", "x")]);
+    let folder = Location::local(left.path().to_owned());
+    let mut app = app(&left, &right);
+
+    key(&mut app, Named::ArrowDown);
+    press(&mut app, Key::Named(Named::PageDown), Modifiers::CTRL);
+    let inside = Archive::at(&folder, "book.epub".as_ref()).unwrap();
+    listed(&mut app, Side::Left, 2, &inside);
+    assert!(screen(&app).find("chapter.xhtml").is_ok());
+
+    press(&mut app, Key::Named(Named::PageUp), Modifiers::CTRL);
+    listed(&mut app, Side::Left, 3, &folder);
+    assert!(screen(&app).find("book.epub").is_ok());
 }
 
 #[test]
@@ -1157,7 +1213,7 @@ fn ctrl_s_compares_the_folders_and_offers_to_bring_the_other_up_to_date() {
 
     // An answer that comes when the pane shows another folder is dropped.
     key(&mut app, Named::Enter);
-    listed(&mut app, Side::Left, 3, &sides[0].parent().unwrap());
+    listed(&mut app, Side::Left, 3, &sides[0].up().unwrap().0);
     compared(&mut app);
     assert!(screen(&app).find("Compare").is_err());
 }

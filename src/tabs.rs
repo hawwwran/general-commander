@@ -224,7 +224,8 @@ impl Tabs {
         from_pane(tab.id, tab.pane.reread())
     }
 
-    /// The tab shown goes to the server, and remembers where it was on the local disk.
+    /// The tab shown goes to the server, or into the archive, and remembers where it
+    /// was on the local disk.
     pub fn connect(&mut self, server: Location) -> Task<Message> {
         let tab = &mut self.tabs[self.shown];
         if tab.pane.location().is_local() {
@@ -340,8 +341,11 @@ fn from_pane(id: u64, task: Task<pane::Message>) -> Task<Message> {
 
 /// The folder's name, as there is no room for the path.
 fn caption(location: &Location) -> String {
-    match location.dir.file_name() {
-        Some(name) => name.to_string_lossy().into_owned(),
+    if let Some(name) = location.dir.file_name() {
+        return name.to_string_lossy().into_owned();
+    }
+    match location.backend.outside() {
+        Some((_, name)) => name.to_string_lossy().into_owned(),
         None if location.is_local() => "/".to_owned(),
         None => location.backend.label(),
     }

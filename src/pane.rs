@@ -631,7 +631,7 @@ impl Pane {
     }
 
     fn has_parent(&self) -> bool {
-        self.location.dir.parent().is_some()
+        self.location.has_parent()
     }
 
     /// The rows of the list: `..` first where there is a parent, then the entries.
@@ -692,11 +692,10 @@ impl Pane {
     }
 
     fn go_up(&mut self) -> Action {
-        let Some(parent) = self.location.parent() else {
+        let Some((above, left)) = self.location.up() else {
             return Action::None;
         };
-        let left = self.location.dir.file_name().map(OsString::from);
-        Action::Run(self.go(parent, left, false))
+        Action::Run(self.go(above, left, false))
     }
 
     fn move_cursor(&mut self, motion: Motion) {

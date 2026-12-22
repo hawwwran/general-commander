@@ -561,6 +561,16 @@ impl<'a> Mover<'a> {
             Place::Fresh(target) => (target, true),
             Place::Over(target) => (target, false),
         };
+        // What comes from an archive or a server replaces a link that is in its place,
+        // and is not written to where the link leads: the link may have come out of
+        // an archive too, and lead anywhere.
+        if !fresh
+            && there.is_some_and(|there| there.is_link)
+            && self.from.local_path(source).is_none()
+            && let Some(local_target) = self.to.local_path(target)
+        {
+            fs::remove_file(local_target)?;
+        }
         self.content(source, target, fresh)?;
         if self.moving {
             self.from.remove_file(source)?;
@@ -569,9 +579,10 @@ impl<'a> Mover<'a> {
         Ok(true)
     }
 
-    /// A link stays a link on the local disk. Elsewhere there are no links to make: one
-    /// to a file goes over as the file, and one to a folder stays behind, as following
-    /// it could go round in circles.
+    /// A link stays a link on the local disk, also one that comes out of an archive.
+    /// Elsewhere there are no links to make: one to a file goes over as the file, and
+    /// one to a folder stays behind, as following it could go round in circles. So
+    /// does one out of an archive, which has no file to send in its place.
     fn link(
         &self,
         entry: &Entry,
@@ -581,16 +592,24 @@ impl<'a> Mover<'a> {
         taken: &mut Names,
     ) -> io::Result<bool> {
         let target = to_dir.join(&entry.name);
-        let Some(local_source) = self
-            .from
-            .local_path(source)
-            .filter(|_| self.to.local_path(&target).is_some())
-        else {
-            if entry.is_dir {
+        let local_source = self.from.local_path(source);
+        let told = match &local_source {
+            Some(_) => None,
+            None => self.from.link_target(source)?,
+        };
+        let to_local = self.to.local_path(&target).is_some();
+        let points_to = match (local_source, told) {
+            (Some(local_source), _) if to_local => fs::read_link(local_source)?,
+            (None, Some(told)) if to_local => told,
+            (None, Some(_)) => {
                 self.tracker.skip();
                 return Ok(false);
             }
-            return self.file(entry, source, to_dir, there, taken);
+            _ if entry.is_dir => {
+                self.tracker.skip();
+                return Ok(false);
+            }
+            _ => return self.file(entry, source, to_dir, there, taken),
         };
         let place = match there {
             Some(there) if there.is_dir && !there.is_link => {
@@ -615,7 +634,7 @@ impl<'a> Mover<'a> {
                 local_target
             }
         };
-        std::os::unix::fs::symlink(fs::read_link(&local_source)?, &local_target)?;
+        std::os::unix::fs::symlink(points_to, &local_target)?;
         if self.moving {
             self.from.remove_file(source)?;
         }
@@ -784,6 +803,7 @@ mod tests {
 
     use super::*;
     use crate::fs::Progress;
+    use crate::fs::archive::Archive;
     use crate::fs::ftp::fake::FakeServer;
     use crate::fs::local::Local;
     use crate::testdir::TestDir;
@@ -885,6 +905,61 @@ mod tests {
         assert_eq!(text(back.path().join("a.txt")), "alpha");
         assert_eq!(text(back.path().join("sub/b.txt")), "beta");
         assert!(there.backend.list(&there.dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_tree_comes_out_of_an_archive_with_its_links() {
+        let (from, to) = (TestDir::new(), TestDir::new());
+        crate::fs::archive::tests::zip(
+            &from.path().join("a.zip"),
+            &[
+                ("a.txt", "alpha"),
+                ("sub/b.txt", "beta"),
+                ("sub/to-a", "->../a.txt"),
+            ],
+        );
+        let inside = Archive::at(&local(from.path()), "a.zip".as_ref()).unwrap();
+
+        let tracker = Tracker::default();
+        let out = Job::Copy(transfer(inside.clone(), local(to.path()), Existing::Skip));
+        run(&out, &tracker).unwrap();
+        assert_eq!(text(to.path().join("a.txt")), "alpha");
+        assert_eq!(text(to.path().join("sub/b.txt")), "beta");
+        let link = fs::read_link(to.path().join("sub/to-a")).unwrap();
+        assert_eq!(link, Path::new("../a.txt"));
+        assert_eq!(tracker.state().done, 3);
+
+        // A file that comes out where a link is replaces the link, and leaves alone
+        // what the link leads to.
+        let kept = from.path().join("kept.txt");
+        fs::write(&kept, "kept").unwrap();
+        fs::remove_file(to.path().join("a.txt")).unwrap();
+        symlink(&kept, to.path().join("a.txt")).unwrap();
+        let again = Job::Copy(transfer(
+            inside.clone(),
+            local(to.path()),
+            Existing::Overwrite,
+        ));
+        run(&again, &Tracker::default()).unwrap();
+        assert_eq!(text(kept), "kept");
+        assert_eq!(text(to.path().join("a.txt")), "alpha");
+        assert!(!to.path().join("a.txt").is_symlink());
+
+        // A server has no links to make, and the archive no file to send in its place.
+        let server = FakeServer::start();
+        let there = Location {
+            backend: Arc::new(server.connect()),
+            dir: "/".into(),
+        };
+        let tracker = Tracker::default();
+        run(
+            &Job::Copy(transfer(inside, there, Existing::Skip)),
+            &tracker,
+        )
+        .unwrap();
+        assert_eq!(text(server.root().join("sub/b.txt")), "beta");
+        assert!(!server.root().join("sub/to-a").exists());
+        assert_eq!(tracker.state().skipped, 1);
     }
 
     #[test]

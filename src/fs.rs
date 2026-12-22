@@ -1,7 +1,8 @@
 //! What a pane lists and the file operations act on: a tree of directories behind a
-//! [`Backend`]. The local disk is one backend and an FTP server another; what lists and
-//! copies does not know which one it talks to.
+//! [`Backend`]. The local disk is one backend, an FTP server another and an archive a
+//! third; what lists and copies does not know which one it talks to.
 
+pub mod archive;
 pub mod ftp;
 pub mod local;
 pub mod sftp;
@@ -114,6 +115,18 @@ pub trait Backend: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Where leaving the root of this tree leads, and the name the tree has there:
+    /// for a tree that is a file in another one, as an archive is.
+    fn outside(&self) -> Option<(Location, OsString)> {
+        None
+    }
+
+    /// What the link at `path` points to, from a backend that knows its links by
+    /// that alone and cannot send one as the file it leads to.
+    fn link_target(&self, _path: &Path) -> io::Result<Option<PathBuf>> {
+        Ok(None)
+    }
+
     /// Whether [`Backend::trash`] can take files, from where the user can get them back.
     fn has_trash(&self) -> bool {
         false
@@ -151,8 +164,21 @@ impl Location {
         format!("{}{}", self.backend.label(), self.dir.display())
     }
 
-    pub fn parent(&self) -> Option<Self> {
-        self.dir.parent().map(|dir| self.at(dir.to_owned()))
+    /// Whether [`Location::up`] leads anywhere.
+    pub fn has_parent(&self) -> bool {
+        self.dir.parent().is_some() || self.backend.outside().is_some()
+    }
+
+    /// The directory above, with the name this one has there. Above the root of a
+    /// tree that is a file in another one is the directory the file is in.
+    pub fn up(&self) -> Option<(Self, Option<OsString>)> {
+        match self.dir.parent() {
+            Some(above) => Some((
+                self.at(above.to_owned()),
+                self.dir.file_name().map(OsString::from),
+            )),
+            None => (self.backend.outside()).map(|(above, name)| (above, Some(name))),
+        }
     }
 
     pub fn child(&self, name: &OsStr) -> Self {

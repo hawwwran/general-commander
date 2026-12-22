@@ -33,6 +33,15 @@ aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc
 # SFTP. libssh2, a C library, built from the copy the crate carries where the system has
 # none; blocking, as the FTP client is.
 ssh2 = "=0.9.7"
+# Archives shown as folders. Zip without the methods and the encryption few archives
+# use: what it cannot unpack it still lists. Tar with gzip,
+# bzip2, xz and zstd around it, each a pure Rust codec.
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+tar = { version = "=0.4.46", default-features = false }
+flate2 = "=1.1.11"
+bzip2 = "=0.6.1"
+lzma-rust2 = "=0.26.0"
+ruzstd = "=0.9.1"
 # The certificate authorities the system trusts, for FTP over TLS.
 rustls-native-certs = "=0.8.5"
 # Iced's executor is Tokio's: its blocking pool runs the file system calls.

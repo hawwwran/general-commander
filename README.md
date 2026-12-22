@@ -23,7 +23,9 @@ to change, green for a file that can be run, and orange for what is selected.
 | --- | --- |
 | Tab | The other pane |
 | Arrows, PgUp, PgDn, Home, End | Move the cursor |
-| Enter | Go into a folder; run a program; open any other file in its application |
+| Enter | Go into a folder or an archive; run a program; open any other file in its application |
+| Ctrl+PgDn | Go into the file as an archive, whatever its name: a `.jar` or an `.epub` is a zip |
+| Ctrl+PgUp | The parent folder |
 | Backspace | The parent folder |
 | Letters, digits | Look for a name by typing it: the cursor goes to the first name that begins with what was typed, or has it. Down and Up go to the next and the one before, Backspace takes a character back, Escape or any other key ends it |
 | Insert, Space | Select (Insert moves on) |
@@ -103,6 +105,22 @@ its header.
 F3, F4 and Enter on a remote file work on a copy in `~/.cache/general-commander`, which
 is removed when the app ends. A file opened with F4 is uploaded each time the editor
 saves it.
+
+## Archives
+
+Enter on an archive goes into it as into a folder: a `.zip`, or a `.tar` with nothing,
+gzip, bzip2, xz or zstd around it (`.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`
+and their short forms). The row `..` at its top leads back out. What is in it is viewed
+with F3 and copied out with F5 like any other file. Ctrl+PgDn goes into a file as an
+archive whatever it is called; what the file is, its content tells.
+
+An archive on a server, or one inside another archive, is looked into as a copy of it.
+
+Nothing in an archive is trusted. A member whose path has `..` in it is left out, so
+none can name a place outside the archive; so is a member below a link. A link comes out
+as a link. Enter on a program in an archive does not run it, as on a server. The first
+file read from a compressed tar unpacks the tar into the app's cache, where it stays
+until the archive is left: a compressed tar can only be read from its start.
 
 ## SFTP
 

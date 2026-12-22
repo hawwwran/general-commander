@@ -21,6 +21,7 @@ use crate::editor;
 use crate::edits::{Edits, Upload};
 use crate::filetype;
 use crate::find::{self, Finder};
+use crate::fs::archive::{self, Archive};
 use crate::fs::ftp::{Failure, Fingerprint, Security};
 use crate::fs::sftp;
 use crate::fs::{self, Entry, Location};
@@ -198,6 +199,8 @@ enum Then {
     View,
     Edit,
     Open,
+    /// The copy is an archive, to go into.
+    Browse,
 }
 
 struct Connecting {
@@ -648,6 +651,10 @@ impl App {
             Key::Named(Named::F7) if modifiers.alt() => return self.find(),
             Key::Named(Named::F7) => return self.ask_new_folder(),
             Key::Named(Named::F8 | Named::Delete) => return self.ask_delete(modifiers.shift()),
+            Key::Named(Named::PageDown) if modifiers.command() => {
+                return self.browse_at_cursor();
+            }
+            Key::Named(Named::PageUp) if modifiers.command() => pane::Message::Parent,
             Key::Named(
                 moves @ (Named::ArrowUp
                 | Named::ArrowDown
@@ -736,6 +743,9 @@ impl App {
     }
 
     fn launch(&mut self, side: Side, path: PathBuf) -> Task<Message> {
+        if path.file_name().is_some_and(archive::goes_by_name) {
+            return self.browse(side, path);
+        }
         match self.panes[side.index()]
             .current()
             .location()
@@ -744,6 +754,35 @@ impl App {
         {
             Some(local) => open_file(side, local),
             None => self.fetch(side, path, Then::Open),
+        }
+    }
+
+    /// Goes into the archive at that path of the side's folder. One that is not on
+    /// the local disk is looked into as a copy of it.
+    fn browse(&mut self, side: Side, path: PathBuf) -> Task<Message> {
+        let Some(name) = path.file_name() else {
+            return Task::none();
+        };
+        let tabs = &mut self.panes[side.index()];
+        match Archive::at(tabs.current().location(), name) {
+            Some(inside) => tabs
+                .connect(inside)
+                .map(move |message| Message::Pane(side, message)),
+            None => self.fetch(side, path, Then::Browse),
+        }
+    }
+
+    /// Ctrl+PageDown: into the file under the cursor as an archive, whatever its
+    /// name. A folder is gone into as Enter does.
+    fn browse_at_cursor(&mut self) -> Task<Message> {
+        let side = self.active;
+        let pane = self.panes[side.index()].current();
+        match pane.cursor_entry() {
+            Some(entry) if !entry.is_dir => {
+                let path = pane.location().dir.join(&entry.name);
+                self.browse(side, path)
+            }
+            _ => self.pane(side, pane::Message::Enter),
         }
     }
 
@@ -818,6 +857,12 @@ impl App {
                 self.show(title, copy)
             }
             Then::Open => open_file(side, copy),
+            Then::Browse => {
+                let name = remote.file_name().unwrap_or_default();
+                (self.panes[side.index()])
+                    .connect(Archive::of_copy(&home, name, copy))
+                    .map(move |message| Message::Pane(side, message))
+            }
             Then::Edit => {
                 self.edits.watch(copy.clone(), home, remote);
                 edit_file(side, copy)
