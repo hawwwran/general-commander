@@ -29,13 +29,12 @@ use crate::scratch;
 use crate::tabs::{self, Tabs};
 use crate::theme;
 use crate::trust::Trust;
-use crate::ui::{HALO, here, plain};
+use crate::ui::{here, plain};
 use crate::viewer::{self, Viewer};
 
-const BAR_HEIGHT: f32 = 40.0;
-/// What is left free at the edges of the window. The sides bring their own room, for
-/// the shadow of the one that is raised.
-const MARGIN: f32 = 2.0;
+const BAR_HEIGHT: f32 = 44.0;
+/// What is left free around the sides and between them.
+const MARGIN: f32 = 8.0;
 /// How often the progress of a job is drawn again.
 const TICK: Duration = Duration::from_millis(150);
 /// How often the copies of remote files in the editor are looked at for a save.
@@ -282,7 +281,7 @@ impl App {
             Message::WindowOpened(id) => window::size(id).map(Message::Resized),
             Message::Resized(size) => {
                 self.window_height = size.height;
-                let side = Size::new((size.width - 2.0 * MARGIN) / 2.0, size.height - BAR_HEIGHT);
+                let side = Size::new((size.width - 3.0 * MARGIN) / 2.0, size.height - BAR_HEIGHT);
                 for tabs in &mut self.panes {
                     tabs.set_size(side);
                 }
@@ -952,7 +951,9 @@ impl App {
                 .view(self.active == side)
                 .map(move |message| Message::Pane(side, message))
         };
-        let panes = row![pane(Side::Left), pane(Side::Right)].height(Length::Fill);
+        let panes = row![pane(Side::Left), pane(Side::Right)]
+            .spacing(MARGIN)
+            .height(Length::Fill);
         // The tabs and the bar bring the room above and under the sides themselves.
         let window = container(column![panes, bar()])
             .padding([0.0, MARGIN])
@@ -1068,7 +1069,6 @@ fn bar<'a>() -> Element<'a, Message> {
     container(buttons)
         .height(BAR_HEIGHT)
         .width(Length::Fill)
-        .padding([0.0, HALO.left])
         .align_y(Vertical::Center)
         .clip(true)
         .into()

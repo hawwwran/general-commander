@@ -13,9 +13,9 @@ use iced::{Element, Length, Size, Task};
 use crate::fs::Location;
 use crate::pane::{self, Pane};
 use crate::theme;
-use crate::ui::{HALO, here, plain, raised};
+use crate::ui::{here, plain};
 
-const BAR_HEIGHT: f32 = 32.0;
+const BAR_HEIGHT: f32 = 36.0;
 /// The widest and the narrowest a tab gets; between them the tabs share the side.
 const TAB_WIDTH: f32 = 180.0;
 const TAB_WIDTH_LEAST: f32 = 44.0;
@@ -24,9 +24,6 @@ const TAB_GAP: f32 = 4.0;
 const ADD_WIDTH: f32 = 30.0;
 /// The frame around the pane.
 const FRAME: f32 = 1.0;
-const SHEET_RADIUS: f32 = 10.0;
-/// What a side draws above and under its pane.
-const AROUND_PANE: f32 = BAR_HEIGHT + 2.0 * FRAME + HALO.top + HALO.bottom;
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -169,15 +166,14 @@ impl Tabs {
     pub fn set_size(&mut self, size: Size) {
         self.size = size;
         for tab in &mut self.tabs {
-            tab.pane.set_height(size.height - AROUND_PANE);
+            tab.pane.set_height(size.height - BAR_HEIGHT - 2.0 * FRAME);
         }
     }
 
     /// A tab that fills its share of a row cannot be told how wide to be at most, so
     /// the width is worked out here.
     fn tab_width(&self) -> f32 {
-        let room = self.size.width - HALO.left - HALO.right - ADD_WIDTH;
-        let share = room / self.tabs.len() as f32 - TAB_GAP;
+        let share = (self.size.width - ADD_WIDTH) / self.tabs.len() as f32 - TAB_GAP;
         share.clamp(TAB_WIDTH_LEAST, TAB_WIDTH)
     }
 
@@ -190,7 +186,7 @@ impl Tabs {
         self.ids += 1;
         let id = self.ids;
         let (mut pane, task) = Pane::new(location);
-        pane.set_height(self.size.height - AROUND_PANE);
+        pane.set_height(self.size.height - BAR_HEIGHT - 2.0 * FRAME);
         self.tabs.insert(
             index,
             Tab {
@@ -263,7 +259,6 @@ impl Tabs {
         )
         .height(BAR_HEIGHT)
         .width(Length::Fill)
-        .padding([0.0, HALO.left])
         .align_y(Vertical::Center)
         .clip(true);
         let tab = &self.tabs[self.shown];
@@ -275,7 +270,7 @@ impl Tabs {
         let framed = container(pane)
             .padding(FRAME)
             .style(move |theme| theme::side(theme, active));
-        column![bar, raised(framed, SHEET_RADIUS, active)].into()
+        column![bar, framed].into()
     }
 
     fn tab(&self, index: usize, tab: &Tab, active: bool) -> Element<'_, Message> {

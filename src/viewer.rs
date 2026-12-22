@@ -418,7 +418,7 @@ impl Viewer {
                 .width(Length::Fill)
                 .padding([PAGE_PADDING, 12.0])
                 .clip(true)
-                .style(|theme| theme::side(theme, false)),
+                .style(|theme| theme::side(theme, true)),
         )
         .on_scroll(|delta| {
             Message::Scrolled(match delta {

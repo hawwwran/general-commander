@@ -13,12 +13,13 @@ use iced::{Border, Color, Theme, color};
 struct Colors {
     /// What the sides, the tabs and the bar lie on.
     window: Color,
-    /// A side, a dialog.
+    /// The side the keys go to, a dialog.
     surface: Color,
-    /// The side the keys go to. In the dark a shadow hardly shows, and what is nearer
-    /// is told by being lighter.
-    lifted: Color,
+    /// The side the keys do not go to: a step towards the window.
+    resting: Color,
     line: Color,
+    /// The frame of the side the keys go to: a line that stands out more.
+    edge: Color,
     text: Color,
     muted: Color,
     accent: Color,
@@ -36,8 +37,9 @@ struct Colors {
 const LIGHT: Colors = Colors {
     window: color!(0xF1F2F5),
     surface: color!(0xFFFFFF),
-    lifted: color!(0xFFFFFF),
+    resting: color!(0xF7F8FA),
     line: color!(0xE2E4E9),
+    edge: color!(0xBFC5CF),
     text: color!(0x1F2328),
     muted: color!(0x6B7280),
     accent: color!(0x3D6DE0),
@@ -51,9 +53,10 @@ const LIGHT: Colors = Colors {
 
 const DARK: Colors = Colors {
     window: color!(0x15171C),
-    surface: color!(0x1E2128),
-    lifted: color!(0x272B36),
+    surface: color!(0x252933),
+    resting: color!(0x1B1E24),
     line: color!(0x30343E),
+    edge: color!(0x535A6B),
     text: color!(0xE4E6EB),
     muted: color!(0x949BA7),
     accent: color!(0x78A0FF),
@@ -120,53 +123,24 @@ pub fn window(theme: &Theme) -> container::Style {
     filled(colors.window, colors.text)
 }
 
-/// A side of the window, or the page of the viewer. The side the keys go to is raised
-/// off the window (see [`halo`]); a frame in the accent would read as a field being
-/// typed into.
+/// A side of the window. The one the keys go to is white with a frame that shows; the
+/// other steps back, greyer and with a fainter frame. Not a frame in the accent, which
+/// reads as a field being typed into, and not a shadow, which Iced's software renderer
+/// paints outside the bounds it redraws, darker with every redraw.
 pub fn side(theme: &Theme, active: bool) -> container::Style {
     let colors = colors(theme);
+    let (background, frame) = if active {
+        (colors.surface, colors.edge)
+    } else {
+        (colors.resting, colors.line)
+    };
     container::Style {
         border: Border {
-            color: colors.line,
+            color: frame,
             width: 1.0,
             radius: 10.0.into(),
         },
-        ..filled(
-            if active {
-                colors.lifted
-            } else {
-                colors.surface
-            },
-            colors.text,
-        )
-    }
-}
-
-/// One layer of the shadow around what is raised: a faint sheet, a little larger than
-/// the one inside it, so that the layers add up towards the middle.
-///
-/// Not a `Shadow`: Iced's software renderer draws that outside the bounds it redraws,
-/// where it is neither cleared nor clipped, and so it grows darker with every redraw.
-pub fn halo(theme: &Theme, on: bool, radius: f32) -> container::Style {
-    if !on {
-        return container::Style::default();
-    }
-    // A dark window needs more of it to show.
-    let alpha = if theme.extended_palette().is_dark {
-        0.07
-    } else {
-        0.022
-    };
-    container::Style {
-        background: Some(
-            Color {
-                a: alpha,
-                ..Color::BLACK
-            }
-            .into(),
-        ),
-        border: rounded(radius),
-        ..container::Style::default()
+        ..filled(background, colors.text)
     }
 }
 
@@ -199,8 +173,8 @@ pub fn tab(theme: &Theme, status: button::Status, shown: bool, active: bool) -> 
     let colors = colors(theme);
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     let (background, text, line) = match (shown, hovered) {
-        (true, _) if active => (Some(colors.lifted), colors.text, colors.line),
-        (true, _) => (Some(colors.surface), colors.text, colors.line),
+        (true, _) if active => (Some(colors.surface), colors.text, colors.edge),
+        (true, _) => (Some(colors.resting), colors.text, colors.line),
         (false, true) => (Some(colors.idle), colors.text, Color::TRANSPARENT),
         (false, false) => (None, colors.muted, Color::TRANSPARENT),
     };
