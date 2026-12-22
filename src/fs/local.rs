@@ -29,6 +29,7 @@ impl Backend for Local {
             // nothing lists as an empty file.
             let metadata = fs::metadata(item.path()).ok();
             entries.push(Entry {
+                kind: None,
                 name: item.file_name(),
                 is_dir: metadata.as_ref().is_some_and(fs::Metadata::is_dir),
                 is_link: item.file_type().is_ok_and(|kind| kind.is_symlink()),

@@ -31,7 +31,8 @@ fn app(left: &TestDir, right: &TestDir) -> App {
     for (side, dir) in [(Side::Left, left), (Side::Right, right)] {
         let listed = pane::Message::Listed {
             generation: 1,
-            listing: Local.list(dir.path()).map_err(|err| err.to_string()),
+            listing: crate::filetype::listing(&Location::local(dir.path().to_owned()))
+                .map_err(|err| err.to_string()),
         };
         app.tell_pane(side, listed);
     }
@@ -285,7 +286,7 @@ fn dialog(app: &mut App, message: dialog::Message) {
 
 /// What the pane's task does once its location is read.
 fn listed(app: &mut App, side: Side, generation: u64, location: &Location) {
-    let listing = location.backend.list(&location.dir);
+    let listing = crate::filetype::listing(location);
     let listed = pane::Message::Listed {
         generation,
         listing: listing.map_err(|err| err.to_string()),
@@ -1229,4 +1230,28 @@ fn alt_f7_finds_files_below_the_folder_and_goes_to_the_one_picked() {
     press(&mut app, Key::Named(Named::F7), Modifiers::ALT);
     key(&mut app, Named::Escape);
     assert!(screen(&app).find("Find files").is_err());
+}
+
+#[test]
+fn a_row_shows_the_picture_the_desktops_theme_has_for_its_type() {
+    let (left, right, desk) = (TestDir::new(), TestDir::new(), TestDir::new());
+    crate::mime::tests::database(&desk);
+    crate::icontheme::tests::themes(&desk);
+    // Before the panes list: a listing looks into the files whose names do not tell.
+    crate::filetype::follow_here(crate::filetype::Desktop::at(
+        &[desk.path().to_owned()],
+        "Bright",
+    ));
+    fs::create_dir(left.path().join("docs")).unwrap();
+    fs::write(left.path().join("photos.zip"), b"zip").unwrap();
+    fs::write(left.path().join("download"), b"PK\x03\x04").unwrap();
+    fs::write(left.path().join("notes.txt"), b"text").unwrap();
+    let app = app(&left, &right);
+    // The theme has a picture for folders and one for archives; a text file keeps the
+    // sheet the app draws.
+    keep(&app, "type-pictures");
+    let mut ui = screen(&app);
+    for name in ["docs", "photos.zip", "download", "notes.txt"] {
+        assert!(ui.find(name).is_ok(), "{name} is not listed");
+    }
 }

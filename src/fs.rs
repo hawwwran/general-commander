@@ -28,6 +28,9 @@ pub struct Entry {
     pub protected: bool,
     /// The permission bits, as `0o644`, where the backend knows them.
     pub mode: Option<u32>,
+    /// The MIME type, where the listing is one for a pane and more than the name was
+    /// asked for it: the file's content. None where the name is all there is to go by.
+    pub kind: Option<Arc<str>>,
 }
 
 impl Entry {

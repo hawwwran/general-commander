@@ -31,6 +31,9 @@ where
     Element::new(Icon::File)
 }
 
+/// The side of the picture in a row of the list.
+pub const ROW_SIDE: f32 = 16.0;
+
 #[derive(Clone, Copy)]
 enum Icon {
     Copy,
@@ -50,7 +53,7 @@ impl Icon {
     fn side(self) -> f32 {
         match self {
             Self::Copy => 14.0,
-            Self::Folder | Self::File => 16.0,
+            Self::Folder | Self::File => ROW_SIDE,
         }
     }
 

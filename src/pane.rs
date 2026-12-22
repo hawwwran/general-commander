@@ -8,17 +8,17 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Local};
 use iced::alignment::{Horizontal, Vertical};
 use iced::mouse::ScrollDelta;
 use iced::widget::{
-    Id, button, column, container, mouse_area, operation, row, stack, text, text_input,
+    Id, button, column, container, image, mouse_area, operation, row, stack, text, text_input,
 };
 use iced::{Element, Font, Length, Padding, Task, Theme, font, mouse};
 
+use crate::filetype;
 use crate::fs::{self, Entry, Location};
 use crate::icon;
 use crate::scrollbar::scrollbar;
@@ -588,19 +588,19 @@ impl Pane {
     fn go(&mut self, location: Location, focus: Option<OsString>, reload: bool) -> Task<Message> {
         self.generation += 1;
         let generation = self.generation;
-        let backend = Arc::clone(&location.backend);
-        let dir = location.dir.clone();
+        let shown = location.clone();
         self.heading = Some(Heading {
             location,
             focus,
             reload,
         });
-        Task::perform(fs::off_thread(move || backend.list(&dir)), move |listing| {
-            Message::Listed {
+        Task::perform(
+            fs::off_thread(move || filetype::listing(&shown)),
+            move |listing| Message::Listed {
                 generation,
                 listing,
-            }
-        })
+            },
+        )
     }
 
     fn listed(&mut self, listing: Result<Vec<Entry>, String>) {
@@ -976,10 +976,18 @@ impl Pane {
         let tone = Tone::of(self.entry_at(index), selected);
         // A folder is told by its picture and its weight, not by a colour: colours
         // are for what is out of the ordinary.
-        let (picture, weight) = if is_dir {
+        let (drawn, weight) = if is_dir {
             (icon::folder(), font::Weight::Bold)
         } else {
             (icon::file(), font::Weight::Normal)
+        };
+        // What Files shows for the type, where the desktop's theme has a picture of it.
+        let picture = match filetype::picture(self.entry_at(index)) {
+            Some(picture) => image(picture)
+                .width(icon::ROW_SIDE)
+                .height(icon::ROW_SIDE)
+                .into(),
+            None => drawn,
         };
         let name = plain(name).font(Font {
             weight,
@@ -1121,6 +1129,7 @@ mod tests {
             executable: false,
             protected: false,
             mode: None,
+            kind: None,
         }
     }
 

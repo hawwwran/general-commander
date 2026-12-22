@@ -576,6 +576,7 @@ fn entry(line: &str, mlsd: bool) -> Option<Entry> {
             | bit(file.can_execute(who), 1)
     });
     Some(Entry {
+        kind: None,
         name: name.into(),
         is_dir: file.is_directory(),
         is_link: file.is_symlink(),

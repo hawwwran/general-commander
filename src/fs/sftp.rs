@@ -376,6 +376,7 @@ fn entry(name: &Path, stat: &FileStat, points_to_dir: bool) -> Option<Entry> {
         executable: !is_dir && mode.is_some_and(|mode| mode & 0o111 != 0),
         protected: false,
         mode,
+        kind: None,
     })
 }
 

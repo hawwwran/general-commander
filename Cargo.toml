@@ -13,7 +13,10 @@ publish = false
 [dependencies]
 # The software renderer only, as in Tasket: a file list needs no GPU, and wgpu costs
 # several times the memory.
-iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "crisp", "tokio", "linux-theme-detection", "x11", "wayland", "advanced"] }
+iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "crisp", "tokio", "linux-theme-detection", "x11", "wayland", "advanced", "image-without-codecs"] }
+# Reads the pictures of the desktop's icon theme, which the renderer is handed as
+# pixels: iced's own image loading would bring every picture format along.
+png = "=0.18.1"
 # Tasket's widget picker for the dev build (`cargo dev`), from hwnhub's registry; a
 # release build never compiles it. It is the owner's own code, so a release of it is
 # taken at once (scripts/dependency-exceptions.toml).

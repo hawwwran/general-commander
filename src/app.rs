@@ -19,6 +19,7 @@ use crate::connect::{self, Plan, Protocol};
 use crate::dialog::{self, Dialog};
 use crate::editor;
 use crate::edits::{Edits, Upload};
+use crate::filetype;
 use crate::find::{self, Finder};
 use crate::fs::ftp::{Failure, Fingerprint, Security};
 use crate::fs::sftp;
@@ -255,6 +256,7 @@ impl App {
         app.trust = Trust::of_user();
         app.host_keys = Trust::of_user_host_keys();
         app.ssh = sftp::Means::of_user();
+        filetype::follow_desktop();
         let (window, opened) = window::open(window_settings(Size::new(1100.0, 700.0)));
         app.main_window = Some(window);
         (app, Task::batch([tasks, opened.discard()]))

@@ -7,6 +7,12 @@ Each side has tabs, and the app comes back with the tabs it was left with. A cli
 a column's title orders the list by it, and again turns the order round. The window
 follows the desktop's light or dark setting.
 
+A row has the picture Files would show for it. The type of a file is told the way
+GIO tells it, from the desktop's MIME database: by the name, and on the local disk by
+the file's first bytes where the name says nothing (on a server by the name alone). The
+picture comes from the icon theme GNOME is set to, where the theme has it as PNG; for
+the rest the app draws a sheet or a folder of its own.
+
 A folder's name is bold. A name has a colour only when there is something to say about
 it: grey for a hidden one (it starts with a dot), violet for one you have no permission
 to change, green for a file that can be run, and orange for what is selected.
