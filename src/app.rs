@@ -158,6 +158,8 @@ enum Pending {
     Queue(String, Vec<Transfer>),
     NewFolder(Side),
     NewFile(Side),
+    /// The permission bits to give those entries of the side's folder.
+    Mode(Side, Vec<Entry>),
     Rename(Side, OsString),
     /// The server to connect the pane to, with the logins `.netrc` knows.
     Connect(Side, Netrc),
@@ -645,6 +647,7 @@ impl App {
                 return Task::none();
             }
             Key::Character("s" | "S") if modifiers.command() => return self.compare(),
+            Key::Character("p" | "P") if modifiers.command() => return self.ask_mode(),
             Key::Character("r" | "R") if modifiers.command() => pane::Message::Reload,
             Key::Character("l" | "L") if modifiers.command() => pane::Message::EditPath,
             Key::Character("f" | "F") if modifiers.command() => return self.ask_connect(),
@@ -1182,6 +1185,29 @@ impl App {
         self.ask(dialog, Pending::NewFile(self.active))
     }
 
+    /// Ctrl+P: the permission bits of what is marked, as octal digits.
+    fn ask_mode(&mut self) -> Task<Message> {
+        let entries = self.panes[self.active.index()].current().marked();
+        let Some(first) = entries.first() else {
+            return Task::none();
+        };
+        let now = match (first.mode, entries.len()) {
+            (Some(mode), 1) => format!("now {}, {:03o}", fs::mode_text(mode), mode),
+            (Some(mode), _) => format!("the first has {}, {:03o}", fs::mode_text(mode), mode),
+            (None, _) => "what they are now is not known".to_owned(),
+        };
+        let line = format!(
+            "Permissions of {} as digits, 644 or 755: {now}. Not for what is inside a folder.",
+            described(&entries)
+        );
+        let typed = first
+            .mode
+            .map(|mode| format!("{mode:03o}"))
+            .unwrap_or_default();
+        let dialog = Dialog::input("Permissions", &line, typed, "Set");
+        self.ask(dialog, Pending::Mode(self.active, entries))
+    }
+
     fn ask_rename(&mut self) -> Task<Message> {
         let Some(entry) = self.panes[self.active.index()].current().cursor_entry() else {
             return Task::none();
@@ -1330,6 +1356,9 @@ impl App {
             },
             Pending::NewFolder(side) => self.make_folder(side, input.unwrap_or_default()),
             Pending::NewFile(side) => self.make_file(side, input.unwrap_or_default()),
+            Pending::Mode(side, entries) => {
+                self.set_mode(side, entries, &input.unwrap_or_default())
+            }
             Pending::Rename(side, from) => self.rename(side, from, input.unwrap_or_default()),
             Pending::Connect(side, netrc) => {
                 self.connect_to(side, &input.unwrap_or_default(), &netrc)
@@ -1431,6 +1460,29 @@ impl App {
                 Ok(name)
             }),
             move |made| Message::Changed(side, made),
+        )
+    }
+
+    fn set_mode(&mut self, side: Side, entries: Vec<Entry>, typed: &str) -> Task<Message> {
+        let pane = self.panes[side.index()].current_mut();
+        let Some(mode) = fs::typed_mode(typed) else {
+            pane.notify("Permissions are three or four digits from 0 to 7, as 644".to_owned());
+            return Task::none();
+        };
+        let location = pane.location().clone();
+        Task::perform(
+            fs::off_thread(move || {
+                for entry in &entries {
+                    location
+                        .backend
+                        .set_mode(&location.dir.join(&entry.name), mode)?;
+                }
+                Ok(entries
+                    .first()
+                    .map(|entry| entry.name.clone())
+                    .unwrap_or_default())
+            }),
+            move |set| Message::Changed(side, set),
         )
     }
 

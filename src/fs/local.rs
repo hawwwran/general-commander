@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -41,6 +41,7 @@ impl Backend for Local {
                 protected: metadata.as_ref().is_some_and(|metadata| {
                     Who::running().is_some_and(|who| !who.may_write(metadata))
                 }),
+                mode: metadata.as_ref().map(|metadata| metadata.mode() & 0o7777),
                 modified: metadata.and_then(|metadata| metadata.modified().ok()),
             });
         }
@@ -65,6 +66,10 @@ impl Backend for Local {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(err) => Err(err),
         }
+    }
+
+    fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
     }
 
     fn make_dir(&self, path: &Path) -> io::Result<()> {

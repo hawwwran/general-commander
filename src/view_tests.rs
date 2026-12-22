@@ -1088,3 +1088,31 @@ fn ctrl_s_compares_the_folders_and_offers_to_bring_the_other_up_to_date() {
     compared(&mut app);
     assert!(screen(&app).find("Compare").is_err());
 }
+
+#[test]
+fn ctrl_p_asks_for_the_permissions_of_what_is_marked() {
+    use std::os::unix::fs::PermissionsExt;
+    let (left, right) = (TestDir::new(), TestDir::new());
+    let script = left.path().join("run.sh");
+    fs::write(&script, b"#!/bin/sh").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o640)).unwrap();
+    let mut app = app(&left, &right);
+    key(&mut app, Named::ArrowDown);
+    ctrl(&mut app, "p");
+    keep(&app, "permissions");
+    assert!(
+        screen(&app)
+            .find(
+                "Permissions of \"run.sh\" as digits, 644 or 755: now rw-r-----, 640. \
+                 Not for what is inside a folder."
+            )
+            .is_ok()
+    );
+    let _ = app.update(Message::Dialog(dialog::Message::Typed("75".into())));
+    key(&mut app, Named::Enter);
+    assert!(
+        screen(&app)
+            .find("Permissions are three or four digits from 0 to 7, as 644")
+            .is_ok()
+    );
+}

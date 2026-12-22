@@ -812,6 +812,9 @@ mod tests {
         fn has_file(&self, path: &Path) -> io::Result<bool> {
             Local.has_file(path)
         }
+        fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
+            Local.set_mode(path, mode)
+        }
         fn make_dir(&self, path: &Path) -> io::Result<()> {
             Local.make_dir(path)
         }

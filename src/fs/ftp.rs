@@ -542,6 +542,18 @@ fn entry(line: &str, mlsd: bool) -> Option<Entry> {
     };
     // A listing without permissions parses as one where nobody may anything.
     let has_permissions = may(File::can_read) || may(File::can_write) || may(File::can_execute);
+    let people = [
+        PosixPexQuery::Owner,
+        PosixPexQuery::Group,
+        PosixPexQuery::Others,
+    ];
+    let mode = people.into_iter().fold(0, |mode, who| {
+        let bit = |can: bool, bit: u32| if can { bit } else { 0 };
+        (mode << 3)
+            | bit(file.can_read(who), 4)
+            | bit(file.can_write(who), 2)
+            | bit(file.can_execute(who), 1)
+    });
     Some(Entry {
         name: name.into(),
         is_dir: file.is_directory(),
@@ -551,6 +563,7 @@ fn entry(line: &str, mlsd: bool) -> Option<Entry> {
         // Who the login is among owner, group and others the server does not say. On
         // the hosting this app is for it is the owner.
         protected: has_permissions && !file.can_write(PosixPexQuery::Owner),
+        mode: has_permissions.then_some(mode),
         // What the parser gives for a line without a time.
         modified: Some(file.modified()).filter(|at| *at != SystemTime::UNIX_EPOCH),
     })
@@ -680,6 +693,15 @@ impl Backend for Ftp {
                 Ok(false)
             }
             Err(err) => Err(err.into()),
+        })
+    }
+
+    /// By `SITE CHMOD`, which is no part of FTP proper but what Unix servers know.
+    fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
+        let path = remote(path)?;
+        self.with(|session| {
+            session.stream.site(format!("CHMOD {mode:o} {path}"))?;
+            Ok(())
         })
     }
 
@@ -880,6 +902,23 @@ mod tests {
         let on_disk = |name: &str| std::fs::read(server.root().join(name)).unwrap();
         assert_eq!(on_disk(".htaccess"), b"deny from all");
         assert_eq!(on_disk("new.txt"), b"");
+    }
+
+    #[test]
+    fn permissions_are_read_from_the_listing_and_set_by_site_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+        let server = FakeServer::start();
+        let on_disk = server.root().join("run me.sh");
+        std::fs::write(&on_disk, b"#!/bin/sh").unwrap();
+        std::fs::set_permissions(&on_disk, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let ftp = server.connect();
+        let mode = |ftp: &Ftp| ftp.list(Path::new("/")).unwrap()[0].mode;
+        assert_eq!(mode(&ftp), Some(0o640));
+
+        ftp.set_mode(Path::new("/run me.sh"), 0o755).unwrap();
+        assert_eq!(mode(&ftp), Some(0o755));
+        assert!(ftp.list(Path::new("/")).unwrap()[0].executable);
+        assert!(ftp.set_mode(Path::new("/missing"), 0o644).is_err());
     }
 
     #[test]

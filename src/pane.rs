@@ -1115,6 +1115,7 @@ mod tests {
             modified: None,
             executable: false,
             protected: false,
+            mode: None,
         }
     }
 

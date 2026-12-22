@@ -25,6 +25,7 @@ to change, green for a file that can be run, and orange for what is selected.
 | Shift+click, Shift with a cursor key | Select the rows from the one clicked last, or the one the cursor was on, to this one |
 | Ctrl+A | Select all |
 | Escape, a click under the last row | Select nothing |
+| Ctrl+P | Permissions of what is marked, typed as digits: 644, 755. On a server by `SITE CHMOD` |
 | Ctrl+R | Read the folder again |
 | Ctrl+S | Compare the folder with the other pane's and bring that one up to date |
 | Ctrl+H, the Hidden switch at the top right | Leave hidden entries (a name that begins with a dot) out of the lists, or show them again |

@@ -5,6 +5,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -337,6 +338,23 @@ impl Connection {
                 fs::remove_dir(self.on_disk(&self.seen(argument))),
                 "250 Removed",
             ),
+            "SITE" => {
+                let mut words = argument.splitn(3, ' ');
+                let mode = match (words.next(), words.next()) {
+                    (Some("CHMOD"), Some(mode)) => u32::from_str_radix(mode, 8).ok(),
+                    _ => None,
+                };
+                match (mode, words.next()) {
+                    (Some(mode), Some(path)) => done(
+                        fs::set_permissions(
+                            self.on_disk(&self.seen(path)),
+                            fs::Permissions::from_mode(mode),
+                        ),
+                        "200 Changed",
+                    ),
+                    _ => "500 Not understood".to_owned(),
+                }
+            }
             "DELE" => done(
                 fs::remove_file(self.on_disk(&self.seen(argument))),
                 "250 Deleted",
@@ -424,7 +442,8 @@ fn list_line(name: &str, metadata: &fs::Metadata, target: Option<&Path>) -> Stri
     };
     let modified: DateTime<Local> = metadata.modified().unwrap().into();
     let mut line = format!(
-        "{kind}rw-r--r-- 1 owner group {} {} {name}",
+        "{kind}{} 1 owner group {} {} {name}",
+        crate::fs::mode_text(metadata.mode()),
         metadata.len(),
         modified.format("%b %d  %Y"),
     );

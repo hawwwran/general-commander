@@ -25,6 +25,8 @@ pub struct Entry {
     /// Without the permission to write that would let the user change it. False where
     /// the backend cannot tell.
     pub protected: bool,
+    /// The permission bits, as `0o644`, where the backend knows them.
+    pub mode: Option<u32>,
 }
 
 impl Entry {
@@ -32,6 +34,31 @@ impl Entry {
     pub fn is_hidden(&self) -> bool {
         self.name.as_encoded_bytes().first() == Some(&b'.')
     }
+}
+
+/// The permission bits as a listing writes them: `rw-r--r--` for `0o644`. The bits
+/// above the nine, as setuid, are not shown.
+pub fn mode_text(mode: u32) -> String {
+    "rwxrwxrwx"
+        .chars()
+        .enumerate()
+        .map(|(place, letter)| {
+            if mode & (0o400 >> place) != 0 {
+                letter
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// The permission bits typed as octal digits, `644` or `0755`, also with the bits
+/// above the nine: `2775`.
+pub fn typed_mode(typed: &str) -> Option<u32> {
+    let digits = typed.trim();
+    let octal =
+        (3..=4).contains(&digits.len()) && digits.bytes().all(|digit| digit.is_ascii_digit());
+    u32::from_str_radix(digits, 8).ok().filter(|_| octal)
 }
 
 /// Told the bytes moved since it was last called. Its error stops the transfer, which is
@@ -65,6 +92,9 @@ pub trait Backend: Send + Sync + fmt::Debug {
     fn has_file(&self, path: &Path) -> io::Result<bool>;
 
     fn make_dir(&self, path: &Path) -> io::Result<()>;
+
+    /// Sets the permission bits of a file or a directory, as `0o644`.
+    fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()>;
 
     /// Removes a file, or a link without what it points to.
     fn remove_file(&self, path: &Path) -> io::Result<()>;
@@ -250,6 +280,18 @@ mod tests {
             b"content"
         );
         assert!(here.make_file(OsStr::new("docs")).is_err());
+    }
+
+    #[test]
+    fn permission_bits_are_written_and_read_as_a_listing_and_as_digits() {
+        assert_eq!(mode_text(0o644), "rw-r--r--");
+        assert_eq!(mode_text(0o4750), "rwxr-x---");
+        assert_eq!(typed_mode("644"), Some(0o644));
+        assert_eq!(typed_mode(" 0755 "), Some(0o755));
+        assert_eq!(typed_mode("2775"), Some(0o2775));
+        for wrong in ["", "64", "888", "rwx", "+644", "07777", "-644"] {
+            assert_eq!(typed_mode(wrong), None, "{wrong}");
+        }
     }
 
     #[test]
