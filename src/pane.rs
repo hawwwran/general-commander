@@ -1,0 +1,668 @@
+//! One pane: the directory it shows, the cursor, the selection and the rows on screen.
+//!
+//! The list is not a scrollable: the pane draws only the rows that fit its height and
+//! moves that window itself, so a directory of any size costs the same to draw and the
+//! cursor decides what is in view.
+
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use chrono::{DateTime, Local};
+use iced::alignment::{Horizontal, Vertical};
+use iced::mouse::ScrollDelta;
+use iced::widget::{column, container, mouse_area, row, text};
+use iced::{Element, Length, Task, Theme};
+
+use crate::fs::{self, Entry, Location};
+use crate::theme;
+
+const HEADER_HEIGHT: f32 = 28.0;
+const STRIP_HEIGHT: f32 = 24.0;
+const ROW_HEIGHT: f32 = 22.0;
+const SIZE_WIDTH: f32 = 120.0;
+const MODIFIED_WIDTH: f32 = 140.0;
+const SIDE_PADDING: [f32; 2] = [0.0, 8.0];
+const COLUMN_GAP: f32 = 12.0;
+/// Rows a notch of the mouse wheel moves the list by.
+const WHEEL_ROWS: f32 = 3.0;
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Listed {
+        generation: u64,
+        listing: Result<Vec<Entry>, String>,
+    },
+    Move(Motion),
+    /// Acts on the row under the cursor: a directory is entered, a file handed to the app.
+    Enter,
+    Parent,
+    Reload,
+    Select {
+        advance: bool,
+    },
+    Pressed(usize),
+    Opened(usize),
+    /// Rows to scroll by, positive towards the top of the list.
+    Scrolled(f32),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Motion {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+/// What the app does after the pane took a message.
+pub enum Action {
+    None,
+    Run(Task<Message>),
+    /// Enter on a file, with its path in the pane's location.
+    Activate(PathBuf),
+}
+
+pub struct Pane {
+    location: Location,
+    entries: Vec<Entry>,
+    cursor: usize,
+    top: usize,
+    visible_rows: usize,
+    /// What a touchpad scrolled beyond the last whole row.
+    scroll_rest: f32,
+    selected: BTreeSet<OsString>,
+    /// Tells the listing asked for last from one a newer request overtook.
+    generation: u64,
+    heading: Option<Heading>,
+    notice: Option<String>,
+}
+
+/// A directory being read; the pane shows it once the listing is in, and stays where it
+/// is when the reading fails.
+struct Heading {
+    location: Location,
+    /// The row to put the cursor on.
+    focus: Option<OsString>,
+    /// The same directory read again: the selection and the scroll position stay.
+    reload: bool,
+}
+
+impl Pane {
+    pub fn new(location: Location) -> (Self, Task<Message>) {
+        let mut pane = Self {
+            location: location.clone(),
+            entries: Vec::new(),
+            cursor: 0,
+            top: 0,
+            visible_rows: 1,
+            scroll_rest: 0.0,
+            selected: BTreeSet::new(),
+            generation: 0,
+            heading: None,
+            notice: None,
+        };
+        let task = pane.go(location, None, false);
+        (pane, task)
+    }
+
+    pub fn location(&self) -> &Location {
+        &self.location
+    }
+
+    /// Shows `notice` under the list until the next key or click.
+    pub fn notify(&mut self, notice: String) {
+        self.notice = Some(notice);
+    }
+
+    /// The height the pane has to draw in, which decides how many rows fit.
+    pub fn set_height(&mut self, height: f32) {
+        let list = height - HEADER_HEIGHT - 2.0 * STRIP_HEIGHT;
+        self.visible_rows = (list / ROW_HEIGHT).floor().max(1.0) as usize;
+        self.keep_cursor_visible();
+    }
+
+    pub fn update(&mut self, message: Message) -> Action {
+        if !matches!(message, Message::Listed { .. } | Message::Scrolled(_)) {
+            self.notice = None;
+        }
+        match message {
+            Message::Listed {
+                generation,
+                listing,
+            } => {
+                if generation == self.generation {
+                    self.listed(listing);
+                }
+                Action::None
+            }
+            Message::Move(motion) => {
+                self.move_cursor(motion);
+                Action::None
+            }
+            Message::Enter => self.enter(),
+            Message::Parent => self.go_up(),
+            Message::Reload => Action::Run(self.reload()),
+            Message::Select { advance } => {
+                if let Some(name) = self.entry_at(self.cursor).map(|entry| entry.name.clone())
+                    && !self.selected.remove(&name)
+                {
+                    self.selected.insert(name);
+                }
+                if advance {
+                    self.move_cursor(Motion::Down);
+                }
+                Action::None
+            }
+            Message::Pressed(index) => {
+                self.put_cursor(index);
+                Action::None
+            }
+            Message::Opened(index) => {
+                self.put_cursor(index);
+                self.enter()
+            }
+            Message::Scrolled(rows) => {
+                self.scroll(rows);
+                Action::None
+            }
+        }
+    }
+
+    fn go(&mut self, location: Location, focus: Option<OsString>, reload: bool) -> Task<Message> {
+        self.generation += 1;
+        let generation = self.generation;
+        let backend = Arc::clone(&location.backend);
+        let dir = location.dir.clone();
+        self.heading = Some(Heading {
+            location,
+            focus,
+            reload,
+        });
+        Task::perform(fs::off_thread(move || backend.list(&dir)), move |listing| {
+            Message::Listed {
+                generation,
+                listing,
+            }
+        })
+    }
+
+    fn reload(&mut self) -> Task<Message> {
+        let focus = self.entry_at(self.cursor).map(|entry| entry.name.clone());
+        self.go(self.location.clone(), focus, true)
+    }
+
+    fn listed(&mut self, listing: Result<Vec<Entry>, String>) {
+        let Some(heading) = self.heading.take() else {
+            return;
+        };
+        let mut entries = match listing {
+            Ok(entries) => entries,
+            Err(err) => {
+                self.notice = Some(err);
+                return;
+            }
+        };
+        // Directories first, then by name whatever its case.
+        entries.sort_by_cached_key(|entry| {
+            (
+                !entry.is_dir,
+                entry.name.to_string_lossy().to_lowercase(),
+                entry.name.clone(),
+            )
+        });
+        self.location = heading.location;
+        self.entries = entries;
+        if heading.reload {
+            let present: HashSet<&OsStr> = self
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_os_str())
+                .collect();
+            self.selected
+                .retain(|name| present.contains(name.as_os_str()));
+        } else {
+            self.selected.clear();
+            self.cursor = 0;
+            self.top = 0;
+        }
+        if let Some(row) = heading.focus.and_then(|name| self.row_of(&name)) {
+            self.cursor = row;
+        }
+        self.cursor = self.cursor.min(self.last_row());
+        self.keep_cursor_visible();
+    }
+
+    fn has_parent(&self) -> bool {
+        self.location.dir.parent().is_some()
+    }
+
+    /// The rows of the list: `..` first where there is a parent, then the entries.
+    fn row_count(&self) -> usize {
+        self.entries.len() + usize::from(self.has_parent())
+    }
+
+    fn last_row(&self) -> usize {
+        self.row_count().saturating_sub(1)
+    }
+
+    /// None for the `..` row and for a row beyond the list.
+    fn entry_at(&self, row: usize) -> Option<&Entry> {
+        let index = row.checked_sub(usize::from(self.has_parent()))?;
+        self.entries.get(index)
+    }
+
+    fn row_of(&self, name: &OsStr) -> Option<usize> {
+        let index = self.entries.iter().position(|entry| entry.name == name)?;
+        Some(index + usize::from(self.has_parent()))
+    }
+
+    fn enter(&mut self) -> Action {
+        let Some(entry) = self.entry_at(self.cursor) else {
+            return self.go_up();
+        };
+        if entry.is_dir {
+            let location = self.location.child(&entry.name);
+            Action::Run(self.go(location, None, false))
+        } else {
+            Action::Activate(self.location.dir.join(&entry.name))
+        }
+    }
+
+    fn go_up(&mut self) -> Action {
+        let Some(parent) = self.location.parent() else {
+            return Action::None;
+        };
+        let left = self.location.dir.file_name().map(OsString::from);
+        Action::Run(self.go(parent, left, false))
+    }
+
+    fn move_cursor(&mut self, motion: Motion) {
+        let last = self.last_row();
+        let page = self.visible_rows.saturating_sub(1).max(1);
+        self.cursor = match motion {
+            Motion::Up => self.cursor.saturating_sub(1),
+            Motion::Down => (self.cursor + 1).min(last),
+            Motion::PageUp => self.cursor.saturating_sub(page),
+            Motion::PageDown => (self.cursor + page).min(last),
+            Motion::Home => 0,
+            Motion::End => last,
+        };
+        self.keep_cursor_visible();
+    }
+
+    fn put_cursor(&mut self, row: usize) {
+        self.cursor = row.min(self.last_row());
+        self.keep_cursor_visible();
+    }
+
+    fn top_limit(&self) -> usize {
+        self.row_count().saturating_sub(self.visible_rows)
+    }
+
+    fn keep_cursor_visible(&mut self) {
+        if self.cursor < self.top {
+            self.top = self.cursor;
+        } else if self.cursor >= self.top + self.visible_rows {
+            self.top = self.cursor + 1 - self.visible_rows;
+        }
+        self.top = self.top.min(self.top_limit());
+    }
+
+    /// Moves the rows in view and leaves the cursor, which the next key brings back.
+    fn scroll(&mut self, rows: f32) {
+        self.scroll_rest += rows;
+        let whole = self.scroll_rest.trunc();
+        self.scroll_rest -= whole;
+        let top = (self.top as f32 - whole).clamp(0.0, self.top_limit() as f32);
+        self.top = top as usize;
+    }
+
+    fn summary(&self) -> String {
+        if self.selected.is_empty() {
+            let folders = self.entries.iter().filter(|entry| entry.is_dir).count();
+            let files = self.entries.len() - folders;
+            return format!("Files: {files}, folders: {folders}");
+        }
+        let bytes: u64 = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.is_dir && self.selected.contains(&entry.name))
+            .map(|entry| entry.size)
+            .sum();
+        format!(
+            "Selected: {}, {} bytes",
+            self.selected.len(),
+            grouped(bytes)
+        )
+    }
+}
+
+#[cfg_attr(feature = "tasket", tasket_probe_macros::locate)]
+impl Pane {
+    pub fn view(&self, active: bool) -> Element<'_, Message> {
+        let header = container(plain(self.location.title()))
+            .height(HEADER_HEIGHT)
+            .width(Length::Fill)
+            .padding(SIDE_PADDING)
+            .align_y(Vertical::Center)
+            .clip(true)
+            .style(move |theme| theme::header(theme, active));
+        let titles = strip(
+            row![
+                plain("Name").width(Length::Fill),
+                plain("Size").width(SIZE_WIDTH).align_x(Horizontal::Right),
+                plain("Modified").width(MODIFIED_WIDTH),
+            ]
+            .spacing(COLUMN_GAP)
+            .into(),
+        );
+        let in_view = self.top..self.row_count().min(self.top + self.visible_rows);
+        let rows = column(in_view.map(|index| self.row(index, active)));
+        let list = mouse_area(
+            container(rows)
+                .height(Length::Fill)
+                .width(Length::Fill)
+                .clip(true),
+        )
+        .on_scroll(|delta| {
+            Message::Scrolled(match delta {
+                ScrollDelta::Lines { y, .. } => y * WHEEL_ROWS,
+                ScrollDelta::Pixels { y, .. } => y / ROW_HEIGHT,
+            })
+        });
+        let footer = strip(match &self.notice {
+            Some(notice) => plain(notice.as_str())
+                .style(|theme: &Theme| text::Style {
+                    color: Some(theme::failure(theme)),
+                })
+                .into(),
+            None => plain(self.summary()).into(),
+        });
+        column![header, titles, list, footer].into()
+    }
+
+    fn row(&self, index: usize, active: bool) -> Element<'_, Message> {
+        let (name, size, modified, selected) = match self.entry_at(index) {
+            None => ("..".to_owned(), "<DIR>".to_owned(), String::new(), false),
+            Some(entry) => (
+                entry.name.to_string_lossy().into_owned(),
+                if entry.is_dir {
+                    "<DIR>".to_owned()
+                } else {
+                    grouped(entry.size)
+                },
+                entry.modified.map(stamp).unwrap_or_default(),
+                self.selected.contains(&entry.name),
+            ),
+        };
+        let cell = move |content: String| {
+            plain(content).style(move |theme: &Theme| text::Style {
+                color: selected.then(|| theme::selected(theme)),
+            })
+        };
+        let cursor = index == self.cursor;
+        let line = row![
+            cell(name).width(Length::Fill),
+            cell(size).width(SIZE_WIDTH).align_x(Horizontal::Right),
+            cell(modified).width(MODIFIED_WIDTH),
+        ]
+        .spacing(COLUMN_GAP);
+        mouse_area(
+            container(line)
+                .height(ROW_HEIGHT)
+                .width(Length::Fill)
+                .padding(SIDE_PADDING)
+                .align_y(Vertical::Center)
+                .clip(true)
+                .style(move |theme| theme::row(theme, cursor, active)),
+        )
+        .on_press(Message::Pressed(index))
+        .on_double_click(Message::Opened(index))
+        .into()
+    }
+}
+
+/// One line of text that is cut where its cell ends.
+fn plain<'a>(content: impl text::IntoFragment<'a>) -> text::Text<'a> {
+    text(content).wrapping(text::Wrapping::None)
+}
+
+fn strip<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
+    container(content)
+        .height(STRIP_HEIGHT)
+        .width(Length::Fill)
+        .padding(SIDE_PADDING)
+        .align_y(Vertical::Center)
+        .clip(true)
+        .style(theme::strip)
+        .into()
+}
+
+/// `1234567` as `1 234 567`.
+fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+fn stamp(time: SystemTime) -> String {
+    DateTime::<Local>::from(time)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, is_dir: bool) -> Entry {
+        Entry {
+            name: name.into(),
+            is_dir,
+            size: 10,
+            modified: None,
+        }
+    }
+
+    fn listed(pane: &mut Pane, entries: Vec<Entry>) {
+        let generation = pane.generation;
+        pane.update(Message::Listed {
+            generation,
+            listing: Ok(entries),
+        });
+    }
+
+    /// A pane in `/home/user` with `count` files `file-00`, `file-01` and so on.
+    fn pane_with_files(count: usize) -> Pane {
+        let (mut pane, _) = Pane::new(Location::local("/home/user".into()));
+        listed(
+            &mut pane,
+            (0..count)
+                .map(|n| entry(&format!("file-{n:02}"), false))
+                .collect(),
+        );
+        pane
+    }
+
+    fn names(pane: &Pane) -> Vec<&str> {
+        pane.entries
+            .iter()
+            .map(|entry| entry.name.to_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn directories_come_first_and_case_does_not_order() {
+        let (mut pane, _) = Pane::new(Location::local("/home/user".into()));
+        listed(
+            &mut pane,
+            vec![
+                entry("beta.txt", false),
+                entry("Alpha.txt", false),
+                entry("zoo", true),
+                entry("Docs", true),
+            ],
+        );
+        assert_eq!(names(&pane), ["Docs", "zoo", "Alpha.txt", "beta.txt"]);
+        assert_eq!(pane.row_count(), 5);
+        assert!(pane.entry_at(0).is_none());
+    }
+
+    #[test]
+    fn the_root_has_no_parent_row() {
+        let (mut pane, _) = Pane::new(Location::local("/".into()));
+        listed(&mut pane, vec![entry("etc", true)]);
+        assert_eq!(pane.row_count(), 1);
+        assert_eq!(pane.entry_at(0).unwrap().name, "etc");
+        assert!(matches!(pane.update(Message::Parent), Action::None));
+    }
+
+    #[test]
+    fn the_cursor_stays_in_the_list_and_in_view() {
+        let mut pane = pane_with_files(20);
+        pane.set_height(HEADER_HEIGHT + 2.0 * STRIP_HEIGHT + 5.0 * ROW_HEIGHT);
+        assert_eq!(pane.visible_rows, 5);
+
+        pane.update(Message::Move(Motion::Up));
+        assert_eq!((pane.cursor, pane.top), (0, 0));
+        pane.update(Message::Move(Motion::PageDown));
+        assert_eq!((pane.cursor, pane.top), (4, 0));
+        pane.update(Message::Move(Motion::Down));
+        assert_eq!((pane.cursor, pane.top), (5, 1));
+        pane.update(Message::Move(Motion::End));
+        assert_eq!((pane.cursor, pane.top), (20, 16));
+        pane.update(Message::Move(Motion::Down));
+        assert_eq!(pane.cursor, 20);
+        pane.update(Message::Move(Motion::Home));
+        assert_eq!((pane.cursor, pane.top), (0, 0));
+    }
+
+    #[test]
+    fn scrolling_moves_the_view_within_the_list() {
+        let mut pane = pane_with_files(20);
+        pane.set_height(HEADER_HEIGHT + 2.0 * STRIP_HEIGHT + 5.0 * ROW_HEIGHT);
+        pane.update(Message::Scrolled(-3.0));
+        assert_eq!((pane.cursor, pane.top), (0, 3));
+        pane.update(Message::Scrolled(-0.6));
+        pane.update(Message::Scrolled(-0.6));
+        assert_eq!(pane.top, 4);
+        pane.update(Message::Scrolled(-100.0));
+        assert_eq!(pane.top, 16);
+        pane.update(Message::Scrolled(100.0));
+        assert_eq!(pane.top, 0);
+    }
+
+    #[test]
+    fn going_up_puts_the_cursor_on_the_directory_left() {
+        let (mut pane, _) = Pane::new(Location::local("/home/user/music".into()));
+        listed(&mut pane, vec![entry("song.ogg", false)]);
+        assert!(matches!(pane.update(Message::Parent), Action::Run(_)));
+        listed(
+            &mut pane,
+            vec![
+                entry("docs", true),
+                entry("music", true),
+                entry("video", true),
+            ],
+        );
+        assert_eq!(pane.location.dir, PathBuf::from("/home/user"));
+        assert_eq!(pane.entry_at(pane.cursor).unwrap().name, "music");
+    }
+
+    #[test]
+    fn enter_goes_into_a_directory_and_hands_a_file_over() {
+        let (mut pane, _) = Pane::new(Location::local("/home/user".into()));
+        listed(&mut pane, vec![entry("docs", true), entry("a.txt", false)]);
+        pane.update(Message::Move(Motion::End));
+        let Action::Activate(path) = pane.update(Message::Enter) else {
+            panic!("a file is handed to the app");
+        };
+        assert_eq!(path, PathBuf::from("/home/user/a.txt"));
+
+        pane.update(Message::Pressed(1));
+        assert!(matches!(pane.update(Message::Enter), Action::Run(_)));
+        listed(&mut pane, vec![]);
+        assert_eq!(pane.location.dir, PathBuf::from("/home/user/docs"));
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_read_is_not_entered() {
+        let (mut pane, _) = Pane::new(Location::local("/home/user".into()));
+        listed(&mut pane, vec![entry("locked", true)]);
+        pane.update(Message::Pressed(1));
+        pane.update(Message::Enter);
+        let generation = pane.generation;
+        pane.update(Message::Listed {
+            generation,
+            listing: Err("Permission denied".into()),
+        });
+        assert_eq!(pane.location.dir, PathBuf::from("/home/user"));
+        assert_eq!(names(&pane), ["locked"]);
+        assert_eq!(pane.notice.as_deref(), Some("Permission denied"));
+    }
+
+    #[test]
+    fn a_listing_overtaken_by_a_newer_request_is_dropped() {
+        let (mut pane, _) = Pane::new(Location::local("/home/user".into()));
+        listed(&mut pane, vec![entry("docs", true)]);
+        pane.update(Message::Pressed(1));
+        pane.update(Message::Enter);
+        let overtaken = pane.generation;
+        pane.update(Message::Parent);
+        pane.update(Message::Listed {
+            generation: overtaken,
+            listing: Ok(vec![entry("inside", false)]),
+        });
+        assert_eq!(pane.location.dir, PathBuf::from("/home/user"));
+        assert_eq!(names(&pane), ["docs"]);
+    }
+
+    #[test]
+    fn a_reload_keeps_the_selection_that_is_still_there() {
+        let mut pane = pane_with_files(3);
+        pane.update(Message::Pressed(1));
+        pane.update(Message::Select { advance: true });
+        pane.update(Message::Select { advance: true });
+        assert_eq!(pane.cursor, 3);
+        assert_eq!(pane.summary(), "Selected: 2, 20 bytes");
+
+        pane.update(Message::Reload);
+        listed(
+            &mut pane,
+            vec![entry("file-01", false), entry("file-02", false)],
+        );
+        assert_eq!(pane.selected.len(), 1);
+        assert!(pane.selected.contains(OsStr::new("file-01")));
+        assert_eq!(pane.entry_at(pane.cursor).unwrap().name, "file-02");
+    }
+
+    #[test]
+    fn the_parent_row_cannot_be_selected() {
+        let mut pane = pane_with_files(2);
+        pane.update(Message::Select { advance: false });
+        assert!(pane.selected.is_empty());
+        pane.update(Message::Pressed(1));
+        pane.update(Message::Select { advance: false });
+        pane.update(Message::Select { advance: false });
+        assert!(pane.selected.is_empty());
+    }
+
+    #[test]
+    fn numbers_are_grouped_in_threes() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1000), "1 000");
+        assert_eq!(grouped(1234567), "1 234 567");
+    }
+}

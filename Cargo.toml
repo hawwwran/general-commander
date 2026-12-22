@@ -19,6 +19,10 @@ iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia",
 # taken at once (scripts/dependency-exceptions.toml).
 tasket-probe = { version = "=0.1.3", registry = "hwnhub", features = ["iced"], optional = true }
 tasket-probe-macros = { version = "=0.1.3", registry = "hwnhub", optional = true }
+# Local time for the modified column.
+chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
+# Iced's executor is Tokio's: its blocking pool runs the file system calls.
+tokio = { version = "=1.54.1", features = ["rt"] }
 
 [features]
 tasket = ["dep:tasket-probe", "dep:tasket-probe-macros"]

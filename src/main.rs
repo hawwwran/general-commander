@@ -1,26 +1,32 @@
 //! `general-commander`: a two-pane file manager with FTP.
 
-use iced::Element;
-use iced::widget::text;
+mod app;
+mod fs;
+mod launcher;
+mod pane;
+#[cfg(test)]
+mod testdir;
+mod theme;
+#[cfg(test)]
+mod view_tests;
+
+use iced::window;
+
+use crate::app::App;
+
+const APP_ID: &str = "com.hawwwran.generalcommander";
 
 fn main() -> iced::Result {
-    iced::application(App::default, App::update, App::view)
+    iced::application(App::boot, App::update, App::view)
         .title("General Commander")
+        .subscription(App::subscription)
+        .window(window::Settings {
+            size: iced::Size::new(1100.0, 700.0),
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: APP_ID.to_owned(),
+                ..Default::default()
+            },
+            ..window::Settings::default()
+        })
         .run()
-}
-
-#[derive(Default)]
-struct App;
-
-#[derive(Debug, Clone)]
-enum Message {}
-
-impl App {
-    fn update(&mut self, message: Message) {
-        match message {}
-    }
-
-    fn view(&self) -> Element<'_, Message> {
-        text("General Commander").into()
-    }
 }
