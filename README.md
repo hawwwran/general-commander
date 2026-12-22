@@ -39,6 +39,7 @@ to change, green for a file that can be run, and orange for what is selected.
 | Shift+F4 | New file: asks for a name, makes the file and opens it in the editor. A file of that name that is there is opened as it is |
 | Shift+F6 | Rename |
 | F7 | New folder |
+| Alt+F7 | Find files below the folder shown |
 | F8, Delete | Move to the trash; with Shift, delete for good |
 | Ctrl+F | Connect the pane to an FTP server |
 | Ctrl+D | Disconnect |
@@ -69,6 +70,12 @@ many are the same. Synchronise then copies only the first two kinds. It goes one
 from the active pane to the other, and takes nothing away: a file that is newer at the
 target, or only there, is left alone. To bring both up to date, do it from each side.
 Hidden files are compared and copied too, whatever the Hidden switch says.
+
+Alt+F7 looks for files below the active pane's folder: by a part of the name, by a
+pattern with `*` and `?`, and, on the local disk, by text inside, whatever its case.
+The list fills while the search runs. Tab goes from one field to the other, Up and
+Down pick a hit, and Enter or a click goes to its folder with the cursor on it. On a
+server only names are looked for.
 
 ## FTP
 

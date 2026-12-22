@@ -6,6 +6,7 @@ mod connect;
 mod dialog;
 mod editor;
 mod edits;
+mod find;
 mod fs;
 mod icon;
 mod launcher;

@@ -263,6 +263,11 @@ impl Pane {
         self.go(location, None, false)
     }
 
+    /// As [`Pane::open`], with the cursor on that name.
+    pub fn open_at(&mut self, location: Location, name: OsString) -> Task<Message> {
+        self.go(location, Some(name), false)
+    }
+
     /// Says under the list that something failed.
     pub fn notify(&mut self, text: String) {
         self.notice = Some(Notice { text, failed: true });

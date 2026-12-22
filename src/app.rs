@@ -19,6 +19,7 @@ use crate::connect::{self, Plan};
 use crate::dialog::{self, Dialog};
 use crate::editor;
 use crate::edits::{Edits, Upload};
+use crate::find::{self, Finder};
 use crate::fs::ftp::{Failure, Fingerprint, Security};
 use crate::fs::{self, Entry, Location};
 use crate::launcher;
@@ -112,6 +113,7 @@ pub enum Message {
         [Location; 2],
         Result<(ops::Comparison, Vec<Entry>), String>,
     ),
+    Find(find::Message),
     /// What to do with the file the running job asks about.
     Clash(Existing),
     ClashForRest(bool),
@@ -138,6 +140,8 @@ enum Modal {
     Connecting(Connecting),
     /// Takes the whole window, not a box over it.
     Viewing(Box<Viewer>),
+    /// Alt+F7, with the side whose folder is searched.
+    Finding(Side, Finder),
 }
 
 /// What F2, F5 and F6 do with what is marked.
@@ -359,7 +363,8 @@ impl App {
             window::resize_events().map(|(window, size)| Message::WindowResized(window, size)),
             window::close_events().map(Message::WindowClosed),
         ];
-        if matches!(self.modal, Some(Modal::Working(_))) || self.queue.is_busy() {
+        let finding = matches!(&self.modal, Some(Modal::Finding(_, finder)) if finder.is_running());
+        if matches!(self.modal, Some(Modal::Working(_))) || self.queue.is_busy() || finding {
             subscriptions.push(iced::time::every(TICK).map(|_| Message::Tick));
         }
         if !self.edits.is_empty() {
@@ -488,6 +493,13 @@ impl App {
             }
             Message::JobDone(done) => self.job_done(done),
             Message::Compared(side, compared, found) => self.compared(side, compared, found),
+            Message::Find(message) => {
+                let Some(Modal::Finding(_, finder)) = &mut self.modal else {
+                    return Task::none();
+                };
+                let action = finder.update(message);
+                self.finder_did(action)
+            }
             Message::Clash(existing) => {
                 if let Some(Modal::Working(working)) = &self.modal {
                     working.tracker.answer(existing, working.for_rest);
@@ -571,6 +583,10 @@ impl App {
                 let action = viewer.key(key);
                 return self.viewer_did(action);
             }
+            Some(Modal::Finding(_, finder)) => {
+                let action = finder.key(key, modifiers.shift());
+                return self.finder_did(action);
+            }
             None => {}
         }
         // A path is being typed: the field took the keys it knows, and the others,
@@ -612,6 +628,7 @@ impl App {
             Key::Named(Named::F5) => return self.ask_transfer(Carry::Copy),
             Key::Named(Named::F6) if modifiers.shift() => return self.ask_rename(),
             Key::Named(Named::F6) => return self.ask_transfer(Carry::Move),
+            Key::Named(Named::F7) if modifiers.alt() => return self.find(),
             Key::Named(Named::F7) => return self.ask_new_folder(),
             Key::Named(Named::F8 | Named::Delete) => return self.ask_delete(modifiers.shift()),
             Key::Named(
@@ -846,6 +863,36 @@ impl App {
         }
     }
 
+    /// Alt+F7: looks for files below the active pane's folder.
+    fn find(&mut self) -> Task<Message> {
+        self.drop_path_edits();
+        let from = self.panes[self.active.index()].current().location().clone();
+        let finder = Finder::new(from);
+        let opened = finder.opened();
+        self.modal = Some(Modal::Finding(self.active, finder));
+        opened
+    }
+
+    fn finder_did(&mut self, action: find::Action) -> Task<Message> {
+        match action {
+            find::Action::None => Task::none(),
+            find::Action::Run(task) => task.map(Message::Find),
+            find::Action::Close => {
+                self.modal = None;
+                Task::none()
+            }
+            find::Action::Go(location, name) => {
+                let Some(Modal::Finding(side, finder)) = self.modal.take() else {
+                    return Task::none();
+                };
+                finder.stop();
+                self.panes[side.index()]
+                    .open_at(location, name)
+                    .map(move |message| Message::Pane(side, message))
+            }
+        }
+    }
+
     fn viewer_did(&mut self, action: viewer::Action) -> Task<Message> {
         match action {
             viewer::Action::None => Task::none(),
@@ -888,6 +935,16 @@ impl App {
             Some(Modal::Working(working)) => Some(Arc::clone(&working.tracker)),
             _ => None,
         }
+    }
+
+    /// Runs the search of the find box on the calling thread, as its task would.
+    #[cfg(test)]
+    pub fn finish_find(&mut self, name: &str, text: &str) {
+        let Some(Modal::Finding(_, finder)) = &mut self.modal else {
+            panic!("nothing is being looked for");
+        };
+        let ended = finder.run_here(name, text);
+        let _ = self.update(Message::Find(ended));
     }
 
     #[cfg(test)]
@@ -1029,8 +1086,10 @@ impl App {
         } else if self.main_window == Some(window) {
             self.main_window = None;
             // A job that waits for an answer would wait for ever with its window gone.
-            if let Some(Modal::Working(working)) = &self.modal {
-                working.tracker.cancel();
+            match &self.modal {
+                Some(Modal::Working(working)) => working.tracker.cancel(),
+                Some(Modal::Finding(_, finder)) => finder.stop(),
+                _ => {}
             }
         }
         if self.main_window.is_none() && self.queue_window.is_none() {
@@ -1583,6 +1642,7 @@ impl App {
             Some(Modal::Working(working)) => Some(working.view()),
             Some(Modal::Connecting(connecting)) => Some(connecting.view()),
             Some(Modal::Viewing(_)) => None,
+            Some(Modal::Finding(_, finder)) => Some(finder.view().map(Message::Find)),
         };
         let content: Element<'_, Message> = match (&self.modal, over) {
             (Some(Modal::Viewing(viewer)), _) => viewer.view().map(Message::Viewer),

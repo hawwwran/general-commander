@@ -213,6 +213,12 @@ impl Tabs {
     }
 
     /// See [`Pane::reread`].
+    /// Shows that folder in the tab that is shown, with the cursor on that name.
+    pub fn open_at(&mut self, location: Location, name: OsString) -> Task<Message> {
+        let tab = &mut self.tabs[self.shown];
+        from_pane(tab.id, tab.pane.open_at(location, name))
+    }
+
     pub fn reread(&mut self) -> Task<Message> {
         let tab = &mut self.tabs[self.shown];
         from_pane(tab.id, tab.pane.reread())

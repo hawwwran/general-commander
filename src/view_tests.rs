@@ -1116,3 +1116,45 @@ fn ctrl_p_asks_for_the_permissions_of_what_is_marked() {
             .is_ok()
     );
 }
+
+#[test]
+fn alt_f7_finds_files_below_the_folder_and_goes_to_the_one_picked() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    fs::create_dir_all(left.path().join("docs/old")).unwrap();
+    fs::write(left.path().join("docs/old/report.txt"), b"the milk price").unwrap();
+    fs::write(left.path().join("docs/notes.txt"), b"nothing").unwrap();
+    fs::write(left.path().join("report.md"), b"milk").unwrap();
+    let mut app = app(&left, &right);
+    press(&mut app, Key::Named(Named::F7), Modifiers::ALT);
+    assert!(screen(&app).find("Find files").is_ok());
+
+    app.finish_find("report", "");
+    keep(&app, "find");
+    {
+        let mut ui = screen(&app);
+        assert!(ui.find("2 found in 3 folders").is_ok());
+        assert!(ui.find("report.md").is_ok());
+        assert!(ui.find("docs/old/report.txt").is_ok());
+    }
+    app.finish_find("*.txt", "milk");
+    assert!(screen(&app).find("1 found in 3 folders").is_ok());
+
+    // Enter in a field goes to the hit, as the search for what the fields hold is through.
+    let _ = app.update(Message::Find(crate::find::Message::Submitted));
+    assert!(screen(&app).find("Find files").is_err(), "the box is gone");
+    let old = Location::local(left.path().join("docs/old"));
+    listed(&mut app, Side::Left, 2, &old);
+    key(&mut app, Named::F8);
+    assert!(
+        screen(&app)
+            .find("Move \"report.txt\" to the trash?")
+            .is_ok(),
+        "the cursor is on it"
+    );
+    key(&mut app, Named::Escape);
+
+    // Escape closes the box.
+    press(&mut app, Key::Named(Named::F7), Modifiers::ALT);
+    key(&mut app, Named::Escape);
+    assert!(screen(&app).find("Find files").is_err());
+}
