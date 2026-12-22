@@ -69,6 +69,11 @@ pub enum Action {
     Activate(PathBuf),
     /// Hidden entries are to be shown, or not, in every tab of the window.
     ShowHidden(bool),
+    /// A right click in the tab shown: see [`pane::Action::Menu`].
+    Menu {
+        on_entry: bool,
+        long: bool,
+    },
 }
 
 pub struct Tabs {
@@ -165,6 +170,7 @@ impl Tabs {
                     pane::Action::None => Action::None,
                     pane::Action::Run(task) => Action::Run(from_pane(id, task)),
                     pane::Action::Activate(path) => Action::Activate(path),
+                    pane::Action::Menu { on_entry, long } => Action::Menu { on_entry, long },
                 }
             }
             Message::Chosen(index) => Action::Run(self.show(index)),

@@ -227,7 +227,7 @@ impl Transfer {
         let from = real(&self.from);
         let to = real(&self.to);
         if from == to {
-            return Some("Both panes show the same folder");
+            return Some("It is in that folder already");
         }
         let into_itself = self
             .entries
@@ -1524,13 +1524,13 @@ mod tests {
         symlink(dir.path(), dir.path().join("alias")).unwrap();
 
         let same = transfer(local(dir.path()), local(dir.path()), Existing::Overwrite);
-        assert_eq!(same.refusal(), Some("Both panes show the same folder"));
+        assert_eq!(same.refusal(), Some("It is in that folder already"));
         let alias = transfer(
             local(dir.path()),
             local(&dir.path().join("alias")),
             Existing::Overwrite,
         );
-        assert_eq!(alias.refusal(), Some("Both panes show the same folder"));
+        assert_eq!(alias.refusal(), Some("It is in that folder already"));
         assert!(run(&Job::Copy(alias), &Tracker::default()).is_err());
         assert_eq!(text(dir.path().join("a.txt")), "alpha");
 

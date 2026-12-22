@@ -32,14 +32,84 @@ use crate::scratch;
 /// content: a text document or a program's package is a zip inside, and Enter on one
 /// is to open it.
 pub fn goes_by_name(name: &OsStr) -> bool {
-    const ENDINGS: [&str; 11] = [
-        ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tbz", ".tar.xz", ".txz",
-        ".tar.zst", ".tzst",
-    ];
     let name = name.to_string_lossy().to_lowercase();
     ENDINGS
         .iter()
         .any(|ending| name.len() > ending.len() && name.ends_with(ending))
+}
+
+const ENDINGS: [&str; 11] = [
+    ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tbz", ".tar.xz", ".txz", ".tar.zst",
+    ".tzst",
+];
+
+/// Whether the file can be gone into: by its name, or by the type its content has,
+/// where that is known. A package or a document that is a zip inside is one too.
+pub fn is_one(name: &OsStr, kind: Option<&str>) -> bool {
+    const KINDS: [&str; 13] = [
+        "application/zip",
+        "application/java-archive",
+        "application/x-java-archive",
+        "application/epub+zip",
+        "application/vnd.android.package-archive",
+        "application/x-tar",
+        "application/x-compressed-tar",
+        "application/x-bzip-compressed-tar",
+        "application/x-bzip2-compressed-tar",
+        "application/x-xz-compressed-tar",
+        "application/x-zstd-compressed-tar",
+        "application/vnd.oasis.opendocument.text",
+        "application/vnd.oasis.opendocument.spreadsheet",
+    ];
+    let by_kind = kind.is_some_and(|kind| {
+        KINDS.contains(&kind) || kind.starts_with("application/vnd.openxmlformats-officedocument.")
+    });
+    goes_by_name(name) || by_kind
+}
+
+/// The archive's name without what says that it is one: the name of the folder it
+/// is unpacked into.
+fn stem(name: &OsStr) -> OsString {
+    let text = name.to_string_lossy();
+    let lower = text.to_lowercase();
+    let ending = ENDINGS.iter().find(|ending| lower.ends_with(*ending));
+    match ending {
+        Some(ending)
+            if text.len() > ending.len() && text.is_char_boundary(text.len() - ending.len()) =>
+        {
+            text[..text.len() - ending.len()].into()
+        }
+        _ => (Path::new(name).file_stem()).map_or_else(|| name.to_owned(), OsStr::to_owned),
+    }
+}
+
+/// What unpacking the archive `name` of the folder `holder` into `target` copies,
+/// and where to: all at its top, into a folder named after the archive, which is
+/// made when it is not there. An archive with one thing at its top is unpacked
+/// into `target` itself: the folder would only wrap it. Blocks.
+pub fn unpacking(
+    holder: &Location,
+    name: &OsStr,
+    target: &Location,
+) -> io::Result<(Location, Vec<Entry>, Location)> {
+    let inside = Archive::at(holder, name)
+        .ok_or_else(|| io::Error::other("Only an archive on the local disk is unpacked"))?;
+    let entries = inside.backend.list(&inside.dir)?;
+    if entries.len() <= 1 {
+        return Ok((inside, entries, target.clone()));
+    }
+    let folder = stem(name);
+    let into = target.child(&folder);
+    let there = target.backend.list(&target.dir)?;
+    match there.iter().find(|entry| entry.name == folder) {
+        Some(entry) if entry.is_dir => {}
+        Some(_) => {
+            let text = format!("A file is in the way at {}", into.dir.display());
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, text));
+        }
+        None => target.backend.make_dir(&into.dir)?,
+    }
+    Ok((inside, entries, into))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -856,6 +926,35 @@ pub mod tests {
         for name in ["letter.docx", "app.jar", "notes.gz", ".zip", "zip"] {
             assert!(!goes_by_name(OsStr::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn an_archive_is_unpacked_into_a_folder_of_its_name() {
+        assert_eq!(stem(OsStr::new("src.tar.gz")), "src");
+        assert_eq!(stem(OsStr::new("Pack.ZIP")), "Pack");
+        assert_eq!(stem(OsStr::new("book.epub")), "book");
+        assert!(is_one(OsStr::new("x.tgz"), None));
+        assert!(is_one(
+            OsStr::new("book.epub"),
+            Some("application/epub+zip")
+        ));
+        assert!(!is_one(OsStr::new("notes.txt"), Some("text/plain")));
+
+        let (dir, to) = (TestDir::new(), TestDir::new());
+        zip(&dir.path().join("many.zip"), &[("a", "a"), ("b", "b")]);
+        zip(&dir.path().join("one.zip"), &[("only/a", "a")]);
+        let holder = Location::local(dir.path().to_owned());
+        let target = Location::local(to.path().to_owned());
+
+        let (_, entries, into) = unpacking(&holder, OsStr::new("many.zip"), &target).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(into.dir, to.path().join("many"));
+        assert!(into.dir.is_dir());
+        // The folder that is there is taken as it is.
+        assert!(unpacking(&holder, OsStr::new("many.zip"), &target).is_ok());
+
+        let (_, entries, into) = unpacking(&holder, OsStr::new("one.zip"), &target).unwrap();
+        assert_eq!((entries.len(), into.dir.as_path()), (1, to.path()));
     }
 
     #[test]

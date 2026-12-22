@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Local};
 use iced::alignment::{Horizontal, Vertical};
@@ -78,6 +78,9 @@ pub enum Message {
     Pressed(usize),
     /// A click in the list under its last row.
     PressedBeside,
+    /// The right button went down on that row, or beside the rows.
+    RightPressed(Option<usize>),
+    RightReleased,
     Opened(usize),
     /// Rows to scroll by, positive towards the top of the list.
     Scrolled(f32),
@@ -178,7 +181,16 @@ pub enum Action {
     Run(Task<Message>),
     /// Enter on a file, with its path in the pane's location.
     Activate(PathBuf),
+    /// A right click, on an entry or not. Held for a while, it asks for more than
+    /// this app's menu: for the file manager of the desktop.
+    Menu {
+        on_entry: bool,
+        long: bool,
+    },
 }
+
+/// How long the right button is held for a long click.
+const LONG_PRESS: Duration = Duration::from_millis(450);
 
 pub struct Pane {
     location: Location,
@@ -193,6 +205,8 @@ pub struct Pane {
     visible_rows: usize,
     /// What a touchpad scrolled beyond the last whole row.
     scroll_rest: f32,
+    /// Where the right button went down and when, while it is down.
+    right_since: Option<(Option<usize>, Instant)>,
     selected: BTreeSet<OsString>,
     /// The row a range is selected from, by Shift with a click or a cursor key: the
     /// row clicked last, or the one the cursor was on when Shift came into it.
@@ -240,6 +254,7 @@ impl Pane {
             top: 0,
             visible_rows: 1,
             scroll_rest: 0.0,
+            right_since: None,
             selected: BTreeSet::new(),
             anchor: None,
             held: Held::default(),
@@ -471,6 +486,31 @@ impl Pane {
             Message::Deselect | Message::PressedBeside => {
                 self.clear_selection();
                 Action::None
+            }
+            Message::RightPressed(row) => {
+                self.right_since = Some((row, Instant::now()));
+                Action::None
+            }
+            Message::RightReleased => {
+                let Some((row, since)) = self.right_since.take() else {
+                    return Action::None;
+                };
+                // A click on what is selected is for all of it; one elsewhere is
+                // for the row alone, or for the folder.
+                let name = row.and_then(|row| Some(self.entry_at(row)?.name.clone()));
+                if name
+                    .as_ref()
+                    .is_none_or(|name| !self.selected.contains(name))
+                {
+                    self.selected.clear();
+                }
+                if let (Some(row), Some(_)) = (row, &name) {
+                    self.put_cursor(row);
+                }
+                Action::Menu {
+                    on_entry: name.is_some(),
+                    long: since.elapsed() >= LONG_PRESS,
+                }
             }
             Message::Enter => self.enter(),
             Message::Parent => self.go_up(),
@@ -858,6 +898,8 @@ impl Pane {
         );
         let list = mouse_area(stack![rows, bar])
             .on_press(Message::PressedBeside)
+            .on_right_press(Message::RightPressed(None))
+            .on_right_release(Message::RightReleased)
             .on_scroll(|delta| {
                 Message::Scrolled(match delta {
                     ScrollDelta::Lines { y, .. } => y * WHEEL_ROWS,
@@ -1029,6 +1071,8 @@ impl Pane {
         )
         .on_press(Message::Pressed(index))
         .on_double_click(Message::Opened(index))
+        .on_right_press(Message::RightPressed(Some(index)))
+        .on_right_release(Message::RightReleased)
         .into()
     }
 }

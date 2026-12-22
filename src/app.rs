@@ -3,7 +3,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use iced::alignment::Vertical;
@@ -13,8 +13,9 @@ use iced::keyboard::{
     key::{Code, Named, Physical},
 };
 use iced::widget::{button, center, column, container, opaque, row, stack, text, toggler};
-use iced::{Element, Length, Size, Subscription, Task, window};
+use iced::{Element, Length, Point, Size, Subscription, Task, mouse, window};
 
+use crate::clipboard;
 use crate::connect::{self, Plan, Protocol};
 use crate::dialog::{self, Dialog};
 use crate::editor;
@@ -26,6 +27,7 @@ use crate::fs::ftp::{Failure, Fingerprint, Security};
 use crate::fs::sftp;
 use crate::fs::{self, Entry, Location};
 use crate::launcher;
+use crate::menu::{self, Menu};
 use crate::netrc::Netrc;
 use crate::ops::{self, Existing, Job, Tracker, Transfer};
 use crate::pane::{self, Motion};
@@ -92,6 +94,13 @@ pub enum Message {
     Key(window::Id, Key, Modifiers, Option<String>),
     /// A click on the bar, which stands for the key.
     Bar(Key, Modifiers),
+    Menu(menu::Message),
+    /// What unpacking an archive copies, and where to.
+    Unpacking(Result<(Location, Vec<Entry>, Location), String>),
+    /// The text of the clipboard, for a paste into the active side.
+    Clipboard(Option<String>),
+    /// The files a pasted text names, with their folder.
+    Pasting(Result<(Location, Vec<Entry>), String>),
     WindowOpened(window::Id),
     WindowResized(window::Id, Size),
     WindowClosed(window::Id),
@@ -145,6 +154,20 @@ enum Modal {
     Viewing(Box<Viewer>),
     /// Alt+F7, with the side whose folder is searched.
     Finding(Side, Finder),
+    /// A right click, for the active side: on an entry of it, or on its folder.
+    Menu(Menu, bool),
+}
+
+/// Where the pointer is in the window it is over. Kept here and not in the app: the
+/// app would be told of every move of the mouse, and drawn again for each, to know
+/// one thing, where a menu opens.
+static POINTER: Mutex<Point> = Mutex::new(Point::ORIGIN);
+
+fn pointer_moved(event: Event, _: event::Status, _: window::Id) -> Option<Message> {
+    if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
+        *POINTER.lock().unwrap_or_else(PoisonError::into_inner) = position;
+    }
+    None
 }
 
 /// What F2, F5 and F6 do with what is marked.
@@ -228,6 +251,10 @@ pub struct App {
     active: Side,
     modal: Option<Modal>,
     window_height: f32,
+    window_width: f32,
+    /// What Copy took last, with the text that went to the clipboard for it: a
+    /// paste of that text is a paste of these, also where they are on no disk.
+    copied: Option<(String, Location, Vec<Entry>)>,
     dark: bool,
     connect_attempts: u64,
     /// The `.netrc` the logins are read from, each time a connection is asked for.
@@ -335,6 +362,8 @@ impl App {
             active: Side::Left,
             modal: None,
             window_height: 0.0,
+            window_width: 0.0,
+            copied: None,
             dark: false,
             connect_attempts: 0,
             netrc: None,
@@ -376,6 +405,7 @@ impl App {
         let mut subscriptions = vec![
             event::listen_with(key_pressed),
             event::listen_with(modifiers_held),
+            event::listen_with(pointer_moved),
             iced::system::theme_changes().map(Message::Mode),
             // The size at boot can be asked for before the window exists, and not every
             // desktop sends a resize when it opens.
@@ -469,6 +499,7 @@ impl App {
             },
             Message::WindowResized(_, size) | Message::Resized(size) => {
                 self.window_height = size.height;
+                self.window_width = size.width;
                 let side = Size::new((size.width - 3.0 * MARGIN) / 2.0, size.height - BAR_HEIGHT);
                 for tabs in &mut self.panes {
                     tabs.set_size(side);
@@ -476,6 +507,38 @@ impl App {
                 if let Some(Modal::Viewing(viewer)) = &mut self.modal {
                     viewer.set_height(size.height);
                 }
+                Task::none()
+            }
+            Message::Menu(message) => {
+                let Some(Modal::Menu(_, on_entry)) = self.modal else {
+                    return Task::none();
+                };
+                self.modal = None;
+                match message {
+                    menu::Message::Chosen(item) => self.do_item(item, on_entry),
+                    menu::Message::Close => Task::none(),
+                }
+            }
+            // The archive took its time to be read, and something else was started
+            // meanwhile: a job that runs is not pushed off the window.
+            Message::Unpacking(Ok(_)) | Message::Pasting(Ok(_)) if self.modal.is_some() => {
+                let pane = self.panes[self.active.index()].current_mut();
+                pane.notify("Not done: something else was started meanwhile".to_owned());
+                Task::none()
+            }
+            Message::Unpacking(Ok((from, entries, to))) => self.start(Job::Copy(Transfer {
+                from,
+                entries,
+                to,
+                existing: Existing::Ask,
+                resume: false,
+            })),
+            Message::Clipboard(text) => self.paste(text),
+            Message::Pasting(Ok((from, entries))) => {
+                self.ask_carry(Carry::Copy, from, entries, self.active)
+            }
+            Message::Unpacking(Err(err)) | Message::Pasting(Err(err)) => {
+                self.panes[self.active.index()].current_mut().notify(err);
                 Task::none()
             }
             Message::Launched(side, launched) => {
@@ -607,6 +670,15 @@ impl App {
                 let action = finder.key(key, modifiers.shift());
                 return self.finder_did(action);
             }
+            Some(Modal::Menu(menu, _)) => {
+                return match menu.key(key) {
+                    menu::Outcome::None => Task::none(),
+                    menu::Outcome::Close => self.update(Message::Menu(menu::Message::Close)),
+                    menu::Outcome::Do(item) => {
+                        self.update(Message::Menu(menu::Message::Chosen(item)))
+                    }
+                };
+            }
             None => {}
         }
         // A path is being typed: the field took the keys it knows, and the others,
@@ -689,6 +761,11 @@ impl App {
             }
             Key::Character("s" | "S") if modifiers.command() => return self.compare(),
             Key::Character("p" | "P") if modifiers.command() => return self.ask_mode(),
+            Key::Character("c" | "C") if modifiers.command() => return self.copy_marked(),
+            Key::Character("v" | "V") if modifiers.command() => {
+                return iced::clipboard::read().map(Message::Clipboard);
+            }
+            Key::Named(Named::ContextMenu) => return self.open_menu(true),
             Key::Character("r" | "R") if modifiers.command() => pane::Message::Reload,
             Key::Character("l" | "L") if modifiers.command() => pane::Message::EditPath,
             Key::Character("f" | "F") if modifiers.command() => return self.ask_connect(),
@@ -721,6 +798,169 @@ impl App {
                 self.show_hidden(show);
                 Task::none()
             }
+            tabs::Action::Menu { on_entry, long } => {
+                self.active = side;
+                if long {
+                    self.show_in_files(on_entry)
+                } else {
+                    self.open_menu(on_entry)
+                }
+            }
+        }
+    }
+
+    /// The menu for what is marked in the active side, or for its folder.
+    fn open_menu(&mut self, on_entry: bool) -> Task<Message> {
+        self.drop_path_edits();
+        let pane = self.panes[self.active.index()].current();
+        let location = pane.location();
+        // The Menu key on the `..` row is for the folder, as a click beside the rows.
+        let marked = if on_entry { pane.marked() } else { Vec::new() };
+        let on_entry = !marked.is_empty();
+        let on = match marked.as_slice() {
+            [] => menu::On::Folder,
+            [entry] => menu::On::Entry(kind_of(location, entry)),
+            _ => menu::On::Several,
+        };
+        let facts = menu::Facts {
+            on,
+            local: location.is_local(),
+            in_archive: location.backend.outside().is_some(),
+        };
+        let at = *POINTER.lock().unwrap_or_else(PoisonError::into_inner);
+        self.modal = Some(Modal::Menu(Menu::new(&facts, at), on_entry));
+        Task::none()
+    }
+
+    /// Does what was chosen in the menu, for the entry under the cursor or what is
+    /// selected; with `on_entry` unset, for the folder.
+    fn do_item(&mut self, item: menu::Item, on_entry: bool) -> Task<Message> {
+        use menu::Item;
+        let side = self.active;
+        match item {
+            Item::Open | Item::Run => self.pane(side, pane::Message::Enter),
+            Item::Browse => self.browse_at_cursor(),
+            Item::OpenOutside => match self.cursor_path() {
+                Some(path) => self.open_outside(side, path),
+                None => Task::none(),
+            },
+            Item::View => self.view_file(),
+            Item::Edit => self.edit_file(),
+            Item::ExtractHere => self.unpack(false),
+            Item::ExtractOther => self.unpack(true),
+            Item::Copy => self.copy_marked(),
+            Item::Paste => iced::clipboard::read().map(Message::Clipboard),
+            Item::CopyOver => self.ask_transfer(Carry::Copy),
+            Item::MoveOver => self.ask_transfer(Carry::Move),
+            Item::Rename => self.ask_rename(),
+            Item::Delete => self.ask_delete(false),
+            Item::Permissions => self.ask_mode(),
+            Item::CopyPath => {
+                let pane = self.panes[side.index()].current();
+                let location = pane.location();
+                let path = match pane.cursor_entry().filter(|_| on_entry) {
+                    Some(entry) => location.child(&entry.name).title(),
+                    None => location.title(),
+                };
+                iced::clipboard::write(path)
+            }
+            Item::ShowInFiles => self.show_in_files(on_entry),
+            Item::NewFolder => self.ask_new_folder(),
+            Item::NewFile => self.ask_new_file(),
+            Item::Reload => self.pane(side, pane::Message::Reload),
+        }
+    }
+
+    /// The path of the entry under the cursor of the active side.
+    fn cursor_path(&self) -> Option<PathBuf> {
+        let pane = self.panes[self.active.index()].current();
+        let entry = pane.cursor_entry()?;
+        Some(pane.location().dir.join(&entry.name))
+    }
+
+    /// Has Files show the entry under the cursor, or the folder where the click was
+    /// on none. Files has no way to be asked for its menu from outside; with the
+    /// file marked there, the menu is one click away.
+    fn show_in_files(&mut self, on_entry: bool) -> Task<Message> {
+        let side = self.active;
+        let pane = self.panes[side.index()].current_mut();
+        let location = pane.location();
+        let (path, marked) = match pane.cursor_entry().filter(|_| on_entry) {
+            Some(entry) => (location.dir.join(&entry.name), true),
+            None => (location.dir.clone(), false),
+        };
+        let Some(local) = location.backend.local_path(&path) else {
+            pane.notify("Files shows only what is on the local disk".to_owned());
+            return Task::none();
+        };
+        Task::perform(
+            fs::off_thread(move || launcher::show_in_files(&local, marked)),
+            move |shown| Message::Launched(side, shown),
+        )
+    }
+
+    /// What is marked goes to the clipboard, as the paths of it.
+    fn copy_marked(&mut self) -> Task<Message> {
+        let pane = self.panes[self.active.index()].current_mut();
+        let entries = pane.marked();
+        if entries.is_empty() {
+            return Task::none();
+        }
+        let location = pane.location().clone();
+        let text = clipboard::text_of(&location, &entries);
+        pane.inform(format!("Copied: {}", entries.len()));
+        self.copied = Some((text.clone(), location, entries));
+        iced::clipboard::write(text)
+    }
+
+    /// Copies into the active side's folder what the clipboard's text stands for:
+    /// what Copy took here, or files of the local disk named in it, as Files names
+    /// what was copied there.
+    fn paste(&mut self, text: Option<String>) -> Task<Message> {
+        // Without a clipboard to read, what was copied here is still pasted.
+        let own = |(copied, ..): &(String, _, _)| text.as_ref().is_none_or(|text| text == copied);
+        if let Some((_, from, entries)) = self.copied.clone().filter(own) {
+            return self.ask_carry(Carry::Copy, from, entries, self.active);
+        }
+        let paths = clipboard::paths_in(&text.unwrap_or_default());
+        if paths.is_empty() {
+            let pane = self.panes[self.active.index()].current_mut();
+            pane.notify("Nothing to paste".to_owned());
+            return Task::none();
+        }
+        Task::perform(
+            fs::off_thread(move || clipboard::found(&paths)),
+            Message::Pasting,
+        )
+    }
+
+    /// Unpacks the archive under the cursor beside itself, or into the other side's
+    /// folder.
+    fn unpack(&mut self, other: bool) -> Task<Message> {
+        let pane = self.panes[self.active.index()].current();
+        let Some(entry) = pane.cursor_entry() else {
+            return Task::none();
+        };
+        let (holder, name) = (pane.location().clone(), entry.name.clone());
+        let target = match other {
+            true => (self.panes[self.active.other().index()].current().location()).clone(),
+            false => holder.clone(),
+        };
+        Task::perform(
+            fs::off_thread(move || archive::unpacking(&holder, &name, &target)),
+            Message::Unpacking,
+        )
+    }
+
+    /// Opens the file in the application the desktop has for it.
+    fn open_outside(&mut self, side: Side, path: PathBuf) -> Task<Message> {
+        let location = self.panes[side.index()].current().location();
+        match location.backend.local_path(&path) {
+            Some(local) => Task::perform(
+                fs::off_thread(move || launcher::open_outside(&local)),
+                move |launched| Message::Launched(side, launched),
+            ),
+            None => self.fetch(side, path, Then::Open),
         }
     }
 
@@ -1039,8 +1279,19 @@ impl App {
     /// F2, F5 and F6: what is marked in the active pane goes to the other pane's folder.
     fn ask_transfer(&mut self, carry: Carry) -> Task<Message> {
         let from = self.panes[self.active.index()].current();
-        let to = self.panes[self.active.other().index()].current();
-        let entries = from.marked();
+        let (location, entries) = (from.location().clone(), from.marked());
+        self.ask_carry(carry, location, entries, self.active.other())
+    }
+
+    /// Asks before these entries of `from` go to the folder that side shows.
+    fn ask_carry(
+        &mut self,
+        carry: Carry,
+        from: Location,
+        entries: Vec<Entry>,
+        to: Side,
+    ) -> Task<Message> {
+        let to = self.panes[to.index()].current();
         if entries.is_empty() {
             return Task::none();
         }
@@ -1052,7 +1303,7 @@ impl App {
             to.location().title(),
         ];
         let transfer = |existing| Transfer {
-            from: from.location().clone(),
+            from: from.clone(),
             entries: entries.clone(),
             to: to.location().clone(),
             existing,
@@ -1759,9 +2010,14 @@ impl App {
             Some(Modal::Connecting(connecting)) => Some(connecting.view()),
             Some(Modal::Viewing(_)) => None,
             Some(Modal::Finding(_, finder)) => Some(finder.view().map(Message::Find)),
+            Some(Modal::Menu(..)) => None,
         };
         let content: Element<'_, Message> = match (&self.modal, over) {
             (Some(Modal::Viewing(viewer)), _) => viewer.view().map(Message::Viewer),
+            (Some(Modal::Menu(menu, _)), _) => {
+                let size = Size::new(self.window_width, self.window_height);
+                stack![window, opaque(menu.view(size).map(Message::Menu))].into()
+            }
             (_, Some(over)) => stack![window, opaque(center(over).style(theme::dim))].into(),
             (_, None) => window.into(),
         };
@@ -1872,6 +2128,22 @@ impl Connecting {
             .spacing(12)
             .into(),
         )
+    }
+}
+
+/// What the menu takes the entry for.
+fn kind_of(location: &Location, entry: &Entry) -> menu::Kind {
+    let local = location.backend.local_path(&location.dir.join(&entry.name));
+    if entry.is_dir {
+        menu::Kind::Dir
+    } else if archive::is_one(&entry.name, entry.kind.as_deref()) {
+        menu::Kind::Archive {
+            local: local.is_some(),
+        }
+    } else if entry.executable && local.is_some_and(|local| launcher::is_program(&local)) {
+        menu::Kind::Program
+    } else {
+        menu::Kind::File
     }
 }
 

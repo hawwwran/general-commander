@@ -1,6 +1,7 @@
 //! `general-commander`: a two-pane file manager with FTP.
 
 mod app;
+mod clipboard;
 mod config;
 mod connect;
 mod dialog;
@@ -12,6 +13,7 @@ mod fs;
 mod icon;
 mod icontheme;
 mod launcher;
+mod menu;
 mod mime;
 mod netrc;
 mod ops;

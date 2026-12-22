@@ -50,6 +50,10 @@ to change, green for a file that can be run, and orange for what is selected.
 | Alt+F7 | Find files below the folder shown |
 | F8, Delete | Move to the trash; with Shift, delete for good |
 | Ctrl+F | Connect the pane to an FTP or SFTP server |
+| Ctrl+C | Copy what is marked: its paths go to the clipboard |
+| Ctrl+V | Paste into the folder shown what Ctrl+C took, or the files copied in Files |
+| Right click, Menu key | The menu of what can be done with the row, the selection or the folder |
+| Long right click | Show the file in Files |
 | Ctrl+D | Disconnect |
 | Ctrl+T | A new tab on the same folder |
 | Ctrl+W | Close the tab |
@@ -105,6 +109,21 @@ its header.
 F3, F4 and Enter on a remote file work on a copy in `~/.cache/general-commander`, which
 is removed when the app ends. A file opened with F4 is uploaded each time the editor
 saves it.
+
+## The menu
+
+A right click opens a menu with what fits the row: a folder is opened, a program run, an
+archive gone into or extracted (beside itself or into the other pane; into a folder of
+its name, unless it has one thing at its top), a file viewed and edited. On several
+selected rows it offers what works for all of them, and beside the rows what works for
+the folder: paste, new folder, new file. Arrows and Enter work in it, Escape closes it.
+
+Copy puts the paths on the clipboard as text, which is all this app's clipboard holds.
+Files copied in Files can be pasted here; what is copied here cannot be pasted in
+Files, which takes only its own format.
+
+The menu of Files itself cannot be opened by another program. A long right click, or
+"Show in Files", opens Files with the file marked, where its menu is one click away.
 
 ## Archives
 

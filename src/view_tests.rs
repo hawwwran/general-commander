@@ -197,7 +197,7 @@ fn a_transfer_between_panes_on_one_folder_is_refused() {
     let mut app = app(&dir, &dir);
     key(&mut app, Named::ArrowDown);
     key(&mut app, Named::F5);
-    assert!(screen(&app).find("Both panes show the same folder").is_ok());
+    assert!(screen(&app).find("It is in that folder already").is_ok());
 }
 
 #[test]
@@ -472,6 +472,158 @@ fn enter_goes_into_an_archive_and_the_row_above_leads_out() {
     assert!(screen(&app).find("pack.zip").is_ok());
     key(&mut app, Named::F3);
     assert!(app.viewer().is_some(), "the cursor is not on the archive");
+}
+
+/// A right click on that row of the left side, or beside its rows.
+fn right_click(app: &mut App, row: Option<usize>) {
+    app.tell_pane(Side::Left, pane::Message::RightPressed(row));
+    app.tell_pane(Side::Left, pane::Message::RightReleased);
+}
+
+#[test]
+fn a_right_click_offers_what_fits_the_row() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    fs::create_dir(left.path().join("a-folder")).unwrap();
+    fs::write(left.path().join("notes.txt"), "notes").unwrap();
+    crate::fs::archive::tests::zip(&left.path().join("pack.zip"), &[("in", "x")]);
+    let mut app = app(&left, &right);
+    press(&mut app, Key::Named(Named::Tab), Modifiers::empty());
+
+    // Rows: `..`, a-folder, notes.txt, pack.zip. The click makes the side active.
+    right_click(&mut app, Some(3));
+    keep(&app, "menu-archive");
+    // The bar under the panes says View, Copy and Delete too: not asked for here.
+    for text in ["Go into the archive", "Extract here", "Paste", "Rename"] {
+        assert!(screen(&app).find(text).is_ok(), "{text} is not offered");
+    }
+    assert!(screen(&app).find("Run").is_err());
+    key(&mut app, Named::Escape);
+    assert!(screen(&app).find("Extract here").is_err());
+
+    right_click(&mut app, Some(1));
+    assert!(screen(&app).find("Open").is_ok());
+    for text in [
+        "Extract here",
+        "Go into the archive",
+        "Open in its application",
+    ] {
+        assert!(
+            screen(&app).find(text).is_err(),
+            "{text} is offered for a folder"
+        );
+    }
+    key(&mut app, Named::Escape);
+
+    right_click(&mut app, None);
+    assert!(screen(&app).find("New file").is_ok());
+    assert!(screen(&app).find("Rename").is_err());
+    key(&mut app, Named::Escape);
+    // The Menu key on the `..` row is for the folder too.
+    key(&mut app, Named::Home);
+    key(&mut app, Named::ContextMenu);
+    assert!(screen(&app).find("New file").is_ok());
+    assert!(screen(&app).find("Rename").is_err());
+    key(&mut app, Named::Escape);
+
+    // The keys walk the menu: the first item of a file is Open, the second View.
+    right_click(&mut app, Some(2));
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::Enter);
+    app.viewer().expect("View opens the viewer").settle();
+    assert!(screen(&app).find("notes").is_ok());
+}
+
+#[test]
+fn a_right_click_on_the_selection_is_for_all_of_it() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(left.path().join(name), "x").unwrap();
+    }
+    let mut app = app(&left, &right);
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::Insert);
+    key(&mut app, Named::Insert);
+
+    right_click(&mut app, Some(1));
+    assert!(screen(&app).find("Rename").is_err());
+    let _ = app.update(Message::Menu(crate::menu::Message::Chosen(
+        crate::menu::Item::Delete,
+    )));
+    assert!(screen(&app).find("Move 2 items to the trash?").is_ok());
+    key(&mut app, Named::Escape);
+
+    // A click on a row that is not selected is for that row alone.
+    right_click(&mut app, Some(3));
+    assert!(screen(&app).find("Rename").is_ok());
+    let _ = app.update(Message::Menu(crate::menu::Message::Chosen(
+        crate::menu::Item::Delete,
+    )));
+    assert!(screen(&app).find("Move \"c.txt\" to the trash?").is_ok());
+}
+
+#[test]
+fn what_was_copied_is_pasted_into_the_other_side() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    fs::write(left.path().join("a.txt"), "content").unwrap();
+    let mut app = app(&left, &right);
+    key(&mut app, Named::ArrowDown);
+    press(&mut app, Key::Character("c".into()), Modifiers::CTRL);
+    assert!(screen(&app).find("Copied: 1").is_ok());
+
+    key(&mut app, Named::Tab);
+    let text = format!("{}/a.txt", left.path().display());
+    let _ = app.update(Message::Clipboard(Some(text)));
+    assert!(screen(&app).find("Copy \"a.txt\" to").is_ok());
+    key(&mut app, Named::Enter);
+    let tracker = app.job_tracker().expect("the copy runs");
+    let folder = |dir: &TestDir| Location::local(dir.path().to_owned());
+    let job = Job::Copy(Transfer {
+        from: folder(&left),
+        entries: Local.list(left.path()).unwrap(),
+        to: folder(&right),
+        existing: Existing::Skip,
+        resume: false,
+    });
+    let done = ops::run(&job, &tracker).map_err(|err| err.to_string());
+    let _ = app.update(Message::JobDone(done));
+    assert_eq!(fs::read(right.path().join("a.txt")).unwrap(), b"content");
+
+    // Text that names no file is nothing to paste; files copied in Files are.
+    let _ = app.update(Message::Clipboard(Some("some words".into())));
+    assert!(screen(&app).find("Nothing to paste").is_ok());
+    // Without a clipboard to read, what was copied here is pasted.
+    let _ = app.update(Message::Clipboard(None));
+    assert!(screen(&app).find("Copy \"a.txt\" to").is_ok());
+}
+
+#[test]
+fn extract_here_unpacks_into_a_folder_named_after_the_archive() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    crate::fs::archive::tests::zip(
+        &left.path().join("pack.zip"),
+        &[("one.txt", "1"), ("two.txt", "2")],
+    );
+    let mut app = app(&left, &right);
+    right_click(&mut app, Some(1));
+    let _ = app.update(Message::Menu(crate::menu::Message::Chosen(
+        crate::menu::Item::ExtractHere,
+    )));
+    let folder = Location::local(left.path().to_owned());
+    let plan = crate::fs::archive::unpacking(&folder, "pack.zip".as_ref(), &folder).unwrap();
+    let _ = app.update(Message::Unpacking(Ok(plan.clone())));
+    let tracker = app.job_tracker().expect("the unpacking runs");
+    let (from, entries, to) = plan;
+    let job = Job::Copy(Transfer {
+        from,
+        entries,
+        to,
+        existing: Existing::Ask,
+        resume: false,
+    });
+    let done = ops::run(&job, &tracker).map_err(|err| err.to_string());
+    let _ = app.update(Message::JobDone(done));
+    assert_eq!(fs::read(left.path().join("pack/two.txt")).unwrap(), b"2");
 }
 
 #[test]

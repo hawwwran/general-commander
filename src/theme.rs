@@ -237,6 +237,20 @@ pub fn quiet_button(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// A line of a menu: plain, and lit under the pointer or where the keys are.
+pub fn menu_item(picked: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let colors = colors(theme);
+        let lit = picked || matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: lit.then(|| colors.tint.into()),
+            text_color: colors.text,
+            border: rounded(6.0),
+            ..button::Style::default()
+        }
+    }
+}
+
 /// A button that is not to be seen, and keeps the room of one that is.
 pub fn unseen_button(_: &Theme, _: button::Status) -> button::Style {
     button::Style {
