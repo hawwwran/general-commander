@@ -211,7 +211,7 @@ fn the_bar_names_the_function_keys() {
         "New folder",
         "F8",
         "Ctrl+F",
-        "FTP",
+        "Connect",
         "Ctrl+D",
         "Disconnect",
         "Ctrl+T",
@@ -313,7 +313,7 @@ fn ctrl_f_connects_a_pane_to_a_server_and_ctrl_d_brings_it_back() {
     keep(&app, "connect");
     {
         let mut ui = screen(&app);
-        for text in ["Connect to FTP", "127.0.0.1", "user", "bob", "carol"] {
+        for text in ["Connect to a server", "127.0.0.1", "user", "bob", "carol"] {
             assert!(ui.find(text).is_ok(), "{text} is not in the dialog");
         }
     }
@@ -404,15 +404,15 @@ fn an_address_that_cannot_be_is_said_under_the_pane() {
     let (left, right) = (TestDir::new(), TestDir::new());
     let mut app = app(&left, &right);
     ctrl(&mut app, "f");
-    assert!(screen(&app).find("Connect to FTP").is_ok());
+    assert!(screen(&app).find("Connect to a server").is_ok());
     dialog(
         &mut app,
-        dialog::Message::Typed("sftp://files.example.org".to_owned()),
+        dialog::Message::Typed("http://files.example.org".to_owned()),
     );
     dialog(&mut app, dialog::Message::Submitted);
     assert!(
         screen(&app)
-            .find("Only ftp:// addresses can be opened")
+            .find("Only ftp:// and sftp:// addresses can be opened")
             .is_ok()
     );
 }
@@ -519,6 +519,78 @@ fn a_certificate_that_fails_the_check_is_trusted_when_the_user_says_so() {
     assert!(
         ui.find("This is not the certificate you trusted for this server before.")
             .is_ok()
+    );
+}
+
+#[test]
+fn the_key_of_an_ssh_server_is_asked_about_before_anything_is_sent() {
+    let (left, right, home) = (TestDir::new(), TestDir::new(), TestDir::new());
+    let kept = home.path().join("trusted-host-keys");
+    let mut app = app(&left, &right).keeping_host_keys_in(kept.clone());
+    let connect = |app: &mut App| {
+        ctrl(app, "f");
+        let typed = "sftp://alice@files.example.org".to_owned();
+        dialog(app, dialog::Message::Typed(typed));
+        dialog(app, dialog::Message::Submitted);
+    };
+    let shown = |digit: &str| Failure::UnknownHost {
+        fingerprint: digit.repeat(64).parse().unwrap(),
+        differs: false,
+    };
+
+    // Keys come first: no password is asked for before the server wants one.
+    connect(&mut app);
+    assert!(screen(&app).find("Connecting").is_ok());
+    let _ = app.update(Message::Connected(1, Err(shown("0"))));
+    keep(&app, "host-key");
+    {
+        let mut ui = screen(&app);
+        assert!(ui.find("Server not known").is_ok());
+        assert!(
+            ui.find("The key of files.example.org is not known yet.")
+                .is_ok()
+        );
+        let nothing = "A".repeat(43);
+        assert!(
+            ui.find(format!("Its fingerprint is SHA256:{nothing}"))
+                .is_ok()
+        );
+    }
+    // Enter is on Cancel, and nothing is kept.
+    key(&mut app, Named::Enter);
+    assert!(screen(&app).find("Server not known").is_err());
+    assert!(
+        Trust::at(kept.clone())
+            .trusted("files.example.org", 22)
+            .is_empty()
+    );
+
+    connect(&mut app);
+    let _ = app.update(Message::Connected(2, Err(shown("0"))));
+    dialog(&mut app, dialog::Message::Pressed(0));
+    assert!(screen(&app).find("Connecting").is_ok());
+    assert_eq!(
+        Trust::at(kept.clone()).trusted("files.example.org", 22),
+        ["0".repeat(64).parse().unwrap()]
+    );
+
+    // No key got in: now the password is asked for.
+    let _ = app.update(Message::Connected(3, Err(Failure::NeedsPassword)));
+    assert!(
+        screen(&app)
+            .find("Password of alice at files.example.org")
+            .is_ok()
+    );
+    key(&mut app, Named::Escape);
+
+    // The server shows another key than the one that was accepted.
+    connect(&mut app);
+    let _ = app.update(Message::Connected(4, Err(shown("1"))));
+    assert!(screen(&app).find("Accept and connect").is_ok());
+    assert!(
+        screen(&app)
+            .find("The key of files.example.org is not known yet.")
+            .is_err()
     );
 }
 

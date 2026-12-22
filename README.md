@@ -1,6 +1,6 @@
 # General Commander
 
-A two-pane file manager for Linux with FTP, driven from the keyboard. Written in Rust
+A two-pane file manager for Linux with FTP and SFTP, driven from the keyboard. Written in Rust
 with [Iced](https://iced.rs).
 
 Each side has tabs, and the app comes back with the tabs it was left with. A click on
@@ -41,7 +41,7 @@ to change, green for a file that can be run, and orange for what is selected.
 | F7 | New folder |
 | Alt+F7 | Find files below the folder shown |
 | F8, Delete | Move to the trash; with Shift, delete for good |
-| Ctrl+F | Connect the pane to an FTP server |
+| Ctrl+F | Connect the pane to an FTP or SFTP server |
 | Ctrl+D | Disconnect |
 | Ctrl+T | A new tab on the same folder |
 | Ctrl+W | Close the tab |
@@ -98,6 +98,25 @@ F3, F4 and Enter on a remote file work on a copy in `~/.cache/general-commander`
 is removed when the app ends. A file opened with F4 is uploaded each time the editor
 saves it.
 
+## SFTP
+
+An address that starts with `sftp://`, as `sftp://user@host` or
+`sftp://host:2222/srv/www`, goes over SSH. Without a user in the address the one of
+`~/.netrc` for that machine is taken, or else your own name.
+
+The server is told by its host key. A key that your `~/.ssh/known_hosts` lists for the
+server passes. Any other is shown with its fingerprint, written as `ssh-keygen -l`
+writes it, and nothing is sent to the server, your name included, before you accept
+it. An accepted key is kept in `~/.config/general-commander/trusted-host-keys`; your
+`known_hosts` is only read. The app asks again when the server shows another key, and
+says so when `known_hosts` lists the server with a different one.
+
+The login tries the password of `~/.netrc` where there is one, then the first few keys
+of the SSH agent, then `id_ed25519`, `id_ecdsa` and `id_rsa` in `~/.ssh` where they
+have no passphrase (one with a passphrase belongs in the agent). When none of them gets
+in and the server takes passwords, you are asked for one. Keys are never read from
+`.netrc`.
+
 ## Settings
 
 `~/.config/general-commander/config`, lines of `key = value`:
@@ -115,8 +134,10 @@ Without it F4 uses `$VISUAL`, then the application the desktop opens plain text 
 cargo build --release
 ```
 
-The toolchain is pinned in `rust-toolchain.toml`. `gio` and `xdg-mime` are used at run
-time for the trash and for opening files.
+The toolchain is pinned in `rust-toolchain.toml`. SFTP is libssh2, a C library: where
+the system has no `libssh2` to link, the copy that comes with the crate is built, which
+needs a C compiler and the headers of OpenSSL (`libssl-dev`). `gio` and `xdg-mime` are
+used at run time for the trash and for opening files.
 
 `data/install-local.sh` puts the app into the desktop's launcher for your user, with
 its icon; `--remove` takes it out again. The desktop finds a window's icon through that

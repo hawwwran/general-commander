@@ -15,12 +15,13 @@ use iced::keyboard::{
 use iced::widget::{button, center, column, container, opaque, row, stack, text, toggler};
 use iced::{Element, Length, Size, Subscription, Task, window};
 
-use crate::connect::{self, Plan};
+use crate::connect::{self, Plan, Protocol};
 use crate::dialog::{self, Dialog};
 use crate::editor;
 use crate::edits::{Edits, Upload};
 use crate::find::{self, Finder};
 use crate::fs::ftp::{Failure, Fingerprint, Security};
+use crate::fs::sftp;
 use crate::fs::{self, Entry, Location};
 use crate::launcher;
 use crate::netrc::Netrc;
@@ -55,7 +56,7 @@ const BAR: [(&str, &str, Named); 7] = [
 ];
 /// The buttons for the keys that go with Ctrl.
 const BAR_CTRL: [(&str, &str, &str); 3] = [
-    ("Ctrl+F", "FTP", "f"),
+    ("Ctrl+F", "Connect", "f"),
     ("Ctrl+D", "Disconnect", "d"),
     ("Ctrl+T", "New tab", "t"),
 ];
@@ -228,6 +229,10 @@ pub struct App {
     /// The `.netrc` the logins are read from, each time a connection is asked for.
     netrc: Option<PathBuf>,
     trust: Trust,
+    /// The host keys accepted for SSH servers.
+    host_keys: Trust,
+    /// The user's SSH files; none of them in a test.
+    ssh: sftp::Means,
     session: session::Store,
     edits: Edits,
     queue: Queue,
@@ -248,6 +253,8 @@ impl App {
         let (mut app, tasks) = Self::starting(session::Store::of_user());
         app.netrc = Netrc::path();
         app.trust = Trust::of_user();
+        app.host_keys = Trust::of_user_host_keys();
+        app.ssh = sftp::Means::of_user();
         let (window, opened) = window::open(window_settings(Size::new(1100.0, 700.0)));
         app.main_window = Some(window);
         (app, Task::batch([tasks, opened.discard()]))
@@ -309,6 +316,12 @@ impl App {
         self
     }
 
+    #[cfg(test)]
+    pub fn keeping_host_keys_in(mut self, file: PathBuf) -> Self {
+        self.host_keys = Trust::at(file);
+        self
+    }
+
     fn with(left: Tabs, right: Tabs) -> Self {
         Self {
             // The right side's bar ends at the corner of the window, where the switch
@@ -321,6 +334,8 @@ impl App {
             connect_attempts: 0,
             netrc: None,
             trust: Trust::nowhere(),
+            host_keys: Trust::nowhere(),
+            ssh: sftp::Means::default(),
             session: session::Store::nowhere(),
             edits: Edits::default(),
             queue: Queue::default(),
@@ -1285,8 +1300,8 @@ impl App {
     fn ask_connect(&mut self) -> Task<Message> {
         let netrc = self.netrc.as_deref().map(Netrc::read).unwrap_or_default();
         let dialog = Dialog::input(
-            "Connect to FTP",
-            "Server, as ftp.example.org or user@ftp.example.org:2121",
+            "Connect to a server",
+            "FTP as ftp.example.org or user@ftp.example.org:2121, SSH as sftp://user@host",
             String::new(),
             "Connect",
         )
@@ -1295,7 +1310,8 @@ impl App {
     }
 
     fn connect_to(&mut self, side: Side, typed: &str, netrc: &Netrc) -> Task<Message> {
-        let plan = match connect::plan(typed, netrc) {
+        let me = std::env::var("USER").ok();
+        let plan = match connect::plan(typed, netrc, me.as_deref()) {
             Ok(plan) => plan,
             Err(why) => {
                 self.panes[side.index()]
@@ -1307,15 +1323,30 @@ impl App {
         if !plan.needs_password {
             return self.connect_encrypted(side, plan);
         }
+        self.ask_password(side, plan)
+    }
+
+    fn ask_password(&mut self, side: Side, plan: Plan) -> Task<Message> {
         let line = format!("Password of {} at {}", plan.account.user, plan.account.host);
-        let dialog = Dialog::secret("Connect to FTP", &line, "Connect");
+        let dialog = Dialog::secret("Connect to a server", &line, "Connect");
         self.ask(dialog, Pending::Password(side, plan))
     }
 
-    /// With the certificates the user trusts for the server, should its own fail the
-    /// check.
+    /// Where what the user accepted for the servers of that kind is kept.
+    fn trust_for(&self, protocol: Protocol) -> &Trust {
+        match protocol {
+            Protocol::Ftp => &self.trust,
+            Protocol::Sftp => &self.host_keys,
+        }
+    }
+
+    /// With the certificates, or the host keys, the user trusts for the server, should
+    /// its own fail the check.
     fn connect_encrypted(&mut self, side: Side, plan: Plan) -> Task<Message> {
-        let trusted = self.trust.trusted(&plan.account.host, plan.account.port);
+        let account = &plan.account;
+        let trusted = self
+            .trust_for(plan.protocol)
+            .trusted(&account.host, account.port);
         self.connect(side, plan, Security::Tls(trusted))
     }
 
@@ -1328,9 +1359,10 @@ impl App {
             plan: plan.clone(),
             security: security.clone(),
         }));
-        Task::perform(connect::open(plan, security), move |opened| {
-            Message::Connected(attempt, opened)
-        })
+        Task::perform(
+            connect::open(plan, security, self.ssh.clone()),
+            move |opened| Message::Connected(attempt, opened),
+        )
     }
 
     fn connected(&mut self, attempt: u64, opened: Result<Location, Failure>) -> Task<Message> {
@@ -1370,6 +1402,42 @@ impl App {
                     Dialog::confirm("Certificate not trusted", lines, &["Trust and connect"], 1);
                 self.ask(dialog, Pending::Trust(side, connecting.plan, fingerprint))
             }
+            Err(Failure::UnknownHost {
+                fingerprint,
+                differs,
+            }) => {
+                let account = &connecting.plan.account;
+                let host = &account.host;
+                let accepted_another = !self.host_keys.trusted(host, account.port).is_empty();
+                let mut lines = Vec::new();
+                if differs {
+                    lines.push(format!(
+                        "Your known_hosts lists {host} with another key than the one it \
+                         shows now. That is what an attack looks like; it also happens \
+                         when a server was set up anew or shows a key of another kind."
+                    ));
+                } else if accepted_another {
+                    lines.push(format!(
+                        "{host} shows another key than the one you accepted for it \
+                         before. That is what an attack looks like; it also happens when \
+                         a server was set up anew."
+                    ));
+                } else {
+                    lines.push(format!("The key of {host} is not known yet."));
+                }
+                lines.push(format!(
+                    "Its fingerprint is {}",
+                    sftp::key_text(fingerprint)
+                ));
+                lines.push(format!(
+                    "Accept this key for {host}? Nothing was sent to the server so far, \
+                     and the app asks again should it show another key."
+                ));
+                // Enter is on Cancel.
+                let dialog = Dialog::confirm("Server not known", lines, &["Accept and connect"], 1);
+                self.ask(dialog, Pending::Trust(side, connecting.plan, fingerprint))
+            }
+            Err(Failure::NeedsPassword) => self.ask_password(side, connecting.plan),
             // Never without asking: the password would go over the network as it is.
             Err(Failure::Unsecured(why)) if matches!(connecting.security, Security::Tls(_)) => {
                 let host = &connecting.plan.account.host;
@@ -1430,7 +1498,8 @@ impl App {
                 // Not kept, as on a disk that is full, it is trusted for this login and
                 // asked about at the next.
                 let account = &plan.account;
-                let _ = self.trust.trust(&account.host, account.port, fingerprint);
+                let trust = self.trust_for(plan.protocol);
+                let _ = trust.trust(&account.host, account.port, fingerprint);
                 self.connect(side, plan, Security::Tls(vec![fingerprint]))
             }
             Pending::Unencrypted(side, plan) => self.connect(side, plan, Security::Plain),

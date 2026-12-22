@@ -69,11 +69,20 @@ impl fmt::Debug for Account {
     }
 }
 
-/// The SHA-256 of a certificate, which tells it from every other one.
+/// The SHA-256 of a certificate, or of the host key of an SSH server, which tells it
+/// from every other one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Fingerprint([u8; 32]);
 
 impl Fingerprint {
+    pub fn of_hash(hash: [u8; 32]) -> Self {
+        Self(hash)
+    }
+
+    pub fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     fn of(certificate: &CertificateDer<'_>) -> Self {
         let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, certificate);
         let mut bytes = [0u8; 32];
@@ -121,7 +130,8 @@ impl FromStr for Fingerprint {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Security {
-    /// Encrypted. A certificate that fails the check passes when it is one of these.
+    /// Encrypted. A certificate that fails the check passes when it is one of these;
+    /// over SSH, a host key that `known_hosts` does not list.
     Tls(Vec<Fingerprint>),
     /// The password and the files go over the network as they are.
     Plain,
@@ -137,6 +147,15 @@ pub enum Failure {
         why: String,
         fingerprint: Fingerprint,
     },
+    /// SFTP: the server shows a host key that neither `known_hosts` vouches for nor
+    /// the user has accepted. Nothing was sent to it.
+    UnknownHost {
+        fingerprint: Fingerprint,
+        /// `known_hosts` lists the server with another key.
+        differs: bool,
+    },
+    /// SFTP: no key got in; the server takes a password and none was given.
+    NeedsPassword,
     Other(String),
 }
 
@@ -147,6 +166,8 @@ impl fmt::Display for Failure {
             Self::Untrusted { why, .. } => {
                 write!(out, "The certificate of the server is not trusted: {why}")
             }
+            Self::UnknownHost { .. } => out.write_str("The key of the server is not known"),
+            Self::NeedsPassword => out.write_str("The server asks for a password"),
             Self::Other(why) => out.write_str(why),
         }
     }

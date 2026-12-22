@@ -4,6 +4,7 @@
 
 pub mod ftp;
 pub mod local;
+pub mod sftp;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;

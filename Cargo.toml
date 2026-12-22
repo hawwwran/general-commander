@@ -27,6 +27,9 @@ suppaftp = { version = "=13.1.0", features = ["rustls-aws-lc-rs"] }
 # The fingerprint of a certificate. The crate rustls runs on, with the features rustls
 # asks of it, so that it is built once.
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
+# SFTP. libssh2, a C library, built from the copy the crate carries where the system has
+# none; blocking, as the FTP client is.
+ssh2 = "=0.9.7"
 # The certificate authorities the system trusts, for FTP over TLS.
 rustls-native-certs = "=0.8.5"
 # Iced's executor is Tokio's: its blocking pool runs the file system calls.

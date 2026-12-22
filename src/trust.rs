@@ -1,5 +1,7 @@
 //! The certificates the user accepted for servers whose certificate fails the check:
 //! `general-commander/trusted-certificates` in the config directory, a line per server.
+//! The host keys accepted for SSH servers are kept the same way, in
+//! `trusted-host-keys`.
 //!
 //! ```text
 //! ftp.example.org:21 3f9a 01bc ...
@@ -18,6 +20,10 @@ pub struct Trust(Option<PathBuf>);
 impl Trust {
     pub fn of_user() -> Self {
         Self(config::dir().map(|dir| dir.join("trusted-certificates")))
+    }
+
+    pub fn of_user_host_keys() -> Self {
+        Self(config::dir().map(|dir| dir.join("trusted-host-keys")))
     }
 
     pub fn nowhere() -> Self {
