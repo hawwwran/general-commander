@@ -235,7 +235,8 @@ impl Dialog {
                     .on_press(Message::Pressed(index)),
             )
         }))
-        .spacing(8);
+        .spacing(8)
+        .wrap();
         card(column![body, buttons].spacing(20).into())
     }
 }

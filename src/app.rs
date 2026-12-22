@@ -4,7 +4,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use iced::alignment::Vertical;
 use iced::event::{self, Event};
@@ -12,7 +12,7 @@ use iced::keyboard::{
     self, Key, Modifiers,
     key::{Code, Named, Physical},
 };
-use iced::widget::{button, center, column, container, opaque, row, stack, text};
+use iced::widget::{button, center, column, container, opaque, row, stack, text, toggler};
 use iced::{Element, Length, Size, Subscription, Task, window};
 
 use crate::connect::{self, Plan};
@@ -104,6 +104,9 @@ pub enum Message {
     /// A file was made in that folder, or was found there, for the editor to open.
     Made(Side, Location, Result<OsString, String>),
     JobDone(Result<(), String>),
+    /// What to do with the file the running job asks about.
+    Clash(Existing),
+    ClashForRest(bool),
     CancelJob,
     /// The login the attempt of that number ended with.
     Connected(u64, Result<Location, Failure>),
@@ -194,6 +197,8 @@ struct Working {
     tracker: Arc<Tracker>,
     /// For a download of one file, in place of a job: what it is and what it is for.
     fetch: Option<Fetch>,
+    /// The answer to a file that is there already is for all that follow too.
+    for_rest: bool,
 }
 
 pub struct App {
@@ -469,6 +474,18 @@ impl App {
                 Task::none()
             }
             Message::JobDone(done) => self.job_done(done),
+            Message::Clash(existing) => {
+                if let Some(Modal::Working(working)) = &self.modal {
+                    working.tracker.answer(existing, working.for_rest);
+                }
+                Task::none()
+            }
+            Message::ClashForRest(for_rest) => {
+                if let Some(Modal::Working(working)) = &mut self.modal {
+                    working.for_rest = for_rest;
+                }
+                Task::none()
+            }
             Message::CancelJob => {
                 if let Some(Modal::Working(working)) = &self.modal {
                     working.tracker.cancel();
@@ -519,8 +536,14 @@ impl App {
                 return self.answer(outcome);
             }
             Some(Modal::Working(working)) => {
-                if matches!(key, Key::Named(Named::Escape)) {
-                    working.tracker.cancel();
+                match key {
+                    Key::Named(Named::Escape) => working.tracker.cancel(),
+                    // On a question Enter is the answer that loses nothing; where
+                    // nothing is asked, the tracker does not take it.
+                    Key::Named(Named::Enter) => {
+                        working.tracker.answer(Existing::Skip, working.for_rest);
+                    }
+                    _ => {}
                 }
                 return Task::none();
             }
@@ -696,6 +719,7 @@ impl App {
             verb: "Downloaded",
             tracker: Arc::clone(&tracker),
             fetch: Some(fetch.clone()),
+            for_rest: false,
         }));
         Task::perform(
             fs::off_thread(move || fetch.run(&tracker)),
@@ -840,6 +864,15 @@ impl App {
         }
     }
 
+    /// The tracker of the job the window waits for, to run the job in a test.
+    #[cfg(test)]
+    pub fn job_tracker(&self) -> Option<Arc<Tracker>> {
+        match &self.modal {
+            Some(Modal::Working(working)) => Some(Arc::clone(&working.tracker)),
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub fn queue_window(&self) -> Option<window::Id> {
         self.queue_window
@@ -916,9 +949,22 @@ impl App {
                 (_, 1) => "1 of them is there already.".to_owned(),
                 _ => format!("{clashes} of them are there already."),
             });
+            // A copy in the background has nobody in front of it to ask.
+            let asks = carry != Carry::Queue;
+            let choices = [
+                ("Overwrite", Existing::Overwrite),
+                ("Overwrite older", Existing::Older),
+                ("Keep both", Existing::Rename),
+                ("Ask for each", Existing::Ask),
+                ("Skip existing", Existing::Skip),
+            ];
+            let (buttons, answers): (Vec<_>, Vec<_>) = choices
+                .into_iter()
+                .filter(|(_, existing)| asks || *existing != Existing::Ask)
+                .unzip();
             // Enter is on the answer that loses nothing.
-            let dialog = Dialog::confirm(title, lines, &["Overwrite", "Skip existing"], 1);
-            (dialog, vec![Existing::Overwrite, Existing::Skip])
+            let dialog = Dialog::confirm(title, lines, &buttons, buttons.len() - 1);
+            (dialog, answers)
         };
         let pending = match carry {
             Carry::Queue => {
@@ -964,6 +1010,10 @@ impl App {
             self.queue_window = None;
         } else if self.main_window == Some(window) {
             self.main_window = None;
+            // A job that waits for an answer would wait for ever with its window gone.
+            if let Some(Modal::Working(working)) = &self.modal {
+                working.tracker.cancel();
+            }
         }
         if self.main_window.is_none() && self.queue_window.is_none() {
             // Nobody is left to watch the copies: the one that runs stops where it
@@ -1198,6 +1248,7 @@ impl App {
             verb: job.verb(),
             tracker: Arc::clone(&tracker),
             fetch: None,
+            for_rest: false,
         }));
         Task::perform(
             fs::off_thread(move || ops::run(&job, &tracker)),
@@ -1366,6 +1417,9 @@ impl App {
 impl Working {
     fn view(&self) -> Element<'_, Message> {
         let state = self.tracker.state();
+        if let Some(clash) = &state.asking {
+            return self.question(clash);
+        }
         dialog::card(
             column![
                 text("Working").size(18),
@@ -1382,6 +1436,63 @@ impl Working {
                     .on_press(Message::CancelJob),
             ]
             .spacing(12)
+            .into(),
+        )
+    }
+}
+
+#[cfg_attr(feature = "tasket", tasket_probe_macros::locate)]
+impl Working {
+    /// What to do with a file that is at the target already, asked in the middle of
+    /// the job.
+    fn question(&self, clash: &ops::Clash) -> Element<'_, Message> {
+        let described = |what: &str, (size, modified): (u64, Option<SystemTime>)| {
+            let when = modified.map(pane::stamp).unwrap_or_default();
+            plain(format!("{what}: {} bytes  {when}", pane::grouped(size)))
+        };
+        let answer = |label: &'static str, existing: Existing| {
+            here(
+                button(text(label))
+                    .padding([7.0, 14.0])
+                    .style(theme::picked_button(existing == Existing::Skip))
+                    .on_press(Message::Clash(existing)),
+            )
+        };
+        let buttons = row![
+            answer("Overwrite", Existing::Overwrite),
+            answer("Overwrite if older", Existing::Older),
+            answer("Keep both", Existing::Rename),
+            answer("Skip", Existing::Skip),
+            here(
+                button(text("Cancel"))
+                    .padding([7.0, 14.0])
+                    .style(theme::picked_button(false))
+                    .on_press(Message::CancelJob)
+            ),
+        ]
+        .spacing(8)
+        .wrap();
+        dialog::card(
+            column![
+                text("It is there already").size(18),
+                plain(clash.target.clone()),
+                column![
+                    described("Coming", clash.coming),
+                    described("There", clash.there)
+                ]
+                .spacing(4),
+                here(
+                    toggler(self.for_rest)
+                        .label("The same for all that follow")
+                        .size(16)
+                        .text_size(13)
+                        .spacing(8)
+                        .style(theme::switch)
+                        .on_toggle(Message::ClashForRest)
+                ),
+                buttons,
+            ]
+            .spacing(14)
             .into(),
         )
     }

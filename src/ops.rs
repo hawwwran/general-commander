@@ -5,13 +5,16 @@
 //! A job stops at the first thing that fails and says what it was. What it did until then
 //! stays done.
 
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, SystemTime};
 
 use crate::fs::{Backend, Entry, Location};
 use crate::scratch;
@@ -21,6 +24,28 @@ use crate::scratch;
 pub enum Existing {
     Overwrite,
     Skip,
+    /// Overwritten where the file that comes is the newer one, left alone otherwise,
+    /// also where one of the two times is not known.
+    Older,
+    /// Both are kept: the file that comes gets a name that is free, as `name (2).txt`.
+    Rename,
+    /// The user is asked at each: see [`Tracker::answer`].
+    Ask,
+}
+
+/// A file that comes and the one of its name that is at the target, for the user to
+/// say what to do. Each with its size and when it was changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Clash {
+    pub target: String,
+    pub coming: (u64, Option<SystemTime>),
+    pub there: (u64, Option<SystemTime>),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Answer {
+    existing: Existing,
+    for_rest: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -93,7 +118,12 @@ pub struct State {
     pub bytes: u64,
     /// The bytes the job has to move, once [`measure`] has added them up.
     pub total: Option<u64>,
+    /// What the job waits for the user to decide, while it does.
+    pub asking: Option<Clash>,
 }
+
+/// How often a job that asked looks for the answer.
+const ASK_POLL: Duration = Duration::from_millis(30);
 
 /// What a job the user stopped says in place of an error.
 pub const CANCELLED: &str = "Cancelled";
@@ -102,6 +132,7 @@ pub const CANCELLED: &str = "Cancelled";
 pub struct Tracker {
     cancelled: AtomicBool,
     state: Mutex<State>,
+    answer: Mutex<Option<Answer>>,
 }
 
 impl Tracker {
@@ -123,6 +154,35 @@ impl Tracker {
             Err(io::Error::other(CANCELLED))
         } else {
             Ok(())
+        }
+    }
+
+    /// What to do with the file the job asks about: `existing` is not `Ask`. With
+    /// `for_rest` the job does the same at every file that follows and asks no more.
+    pub fn answer(&self, existing: Existing, for_rest: bool) {
+        if self.locked().asking.take().is_some() {
+            let answer = Answer { existing, for_rest };
+            *self.answer.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
+        }
+    }
+
+    /// Waits for [`Tracker::answer`], or for the job to be cancelled.
+    fn ask(&self, clash: Clash) -> io::Result<Answer> {
+        self.locked().asking = Some(clash);
+        loop {
+            if let Err(cancelled) = self.check() {
+                self.locked().asking = None;
+                return Err(cancelled);
+            }
+            let answer = self
+                .answer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(answer) = answer {
+                return Ok(answer);
+            }
+            thread::sleep(ASK_POLL);
         }
     }
 
@@ -196,7 +256,8 @@ struct Mover<'a> {
     from: &'a dyn Backend,
     to: &'a dyn Backend,
     same_tree: bool,
-    existing: Existing,
+    /// In a cell, as an answer "for the rest" changes it while the job runs.
+    existing: Cell<Existing>,
     /// The source is removed once it is at the target.
     moving: bool,
     tracker: &'a Tracker,
@@ -208,7 +269,7 @@ impl<'a> Mover<'a> {
             from: &*transfer.from.backend,
             to: &*transfer.to.backend,
             same_tree: transfer.from.same_tree(&transfer.to),
-            existing: transfer.existing,
+            existing: Cell::new(transfer.existing),
             moving,
             tracker,
         }
@@ -225,7 +286,7 @@ impl<'a> Mover<'a> {
     /// Whether everything went over. A directory that kept something back, because a
     /// file was skipped, is not removed when moving.
     fn entries(&self, from_dir: &Path, entries: &[Entry], to_dir: &Path) -> io::Result<bool> {
-        let there: HashMap<OsString, Entry> = self
+        let mut there: Names = self
             .to
             .list(to_dir)?
             .into_iter()
@@ -233,9 +294,49 @@ impl<'a> Mover<'a> {
             .collect();
         let mut all = true;
         for entry in entries {
-            all &= self.entry(from_dir, entry, to_dir, there.get(&entry.name))?;
+            all &= self.entry(from_dir, entry, to_dir, &mut there)?;
+            // Whatever is at the target under this name now, the name is taken: a file
+            // that is kept beside its namesake must not get it.
+            there
+                .entry(entry.name.clone())
+                .or_insert_with(|| entry.clone());
         }
         Ok(all)
+    }
+
+    /// Where the file goes that has a namesake at the target, or None to leave it
+    /// behind. A new name is noted in `taken`, so that the next file does not get it.
+    fn place(
+        &self,
+        entry: &Entry,
+        to_dir: &Path,
+        there: &Entry,
+        taken: &mut Names,
+    ) -> io::Result<Option<Place>> {
+        let target = to_dir.join(&entry.name);
+        let mut existing = self.existing.get();
+        if existing == Existing::Ask {
+            let answer = self.tracker.ask(Clash {
+                target: target.display().to_string(),
+                coming: (entry.size, entry.modified),
+                there: (there.size, there.modified),
+            })?;
+            if answer.for_rest {
+                self.existing.set(answer.existing);
+            }
+            existing = answer.existing;
+        }
+        let newer = matches!((entry.modified, there.modified), (Some(coming), Some(there)) if coming > there);
+        Ok(match existing {
+            Existing::Overwrite => Some(Place::Over(target)),
+            Existing::Older if newer => Some(Place::Over(target)),
+            Existing::Rename => {
+                let name = free_name(&entry.name, taken);
+                taken.insert(name.clone(), entry.clone());
+                Some(Place::Fresh(to_dir.join(name)))
+            }
+            Existing::Older | Existing::Skip | Existing::Ask => None,
+        })
     }
 
     fn entry(
@@ -243,10 +344,12 @@ impl<'a> Mover<'a> {
         from_dir: &Path,
         entry: &Entry,
         to_dir: &Path,
-        there: Option<&Entry>,
+        taken: &mut Names,
     ) -> io::Result<bool> {
         let source = from_dir.join(&entry.name);
         let target = to_dir.join(&entry.name);
+        let there = taken.get(&entry.name).cloned();
+        let there = there.as_ref();
         self.tracker.on(&source)?;
         // Within one tree a rename moves a whole directory at once. Where it cannot, as
         // across two disks, the content is copied and the source removed.
@@ -259,11 +362,11 @@ impl<'a> Mover<'a> {
             return Ok(true);
         }
         if entry.is_link {
-            self.link(entry, &source, &target, there)
+            self.link(entry, &source, to_dir, there, taken)
         } else if entry.is_dir {
             self.dir(&source, &target, there)
         } else {
-            self.file(&source, &target, there)
+            self.file(entry, &source, to_dir, there, taken)
         }
     }
 
@@ -281,16 +384,30 @@ impl<'a> Mover<'a> {
         Ok(all)
     }
 
-    fn file(&self, source: &Path, target: &Path, there: Option<&Entry>) -> io::Result<bool> {
-        match there {
-            Some(there) if there.is_dir => return Err(in_the_way(target, "a folder")),
-            Some(_) if self.existing == Existing::Skip => {
-                self.tracker.skip();
-                return Ok(false);
+    fn file(
+        &self,
+        entry: &Entry,
+        source: &Path,
+        to_dir: &Path,
+        there: Option<&Entry>,
+        taken: &mut Names,
+    ) -> io::Result<bool> {
+        let place = match there {
+            Some(there) if there.is_dir => {
+                return Err(in_the_way(&to_dir.join(&entry.name), "a folder"));
             }
-            _ => {}
-        }
-        self.content(source, target, there.is_none())?;
+            Some(there) => self.place(entry, to_dir, there, taken)?,
+            None => Some(Place::Fresh(to_dir.join(&entry.name))),
+        };
+        let Some(place) = place else {
+            self.tracker.skip();
+            return Ok(false);
+        };
+        let (target, fresh) = match &place {
+            Place::Fresh(target) => (target, true),
+            Place::Over(target) => (target, false),
+        };
+        self.content(source, target, fresh)?;
         if self.moving {
             self.from.remove_file(source)?;
         }
@@ -305,29 +422,45 @@ impl<'a> Mover<'a> {
         &self,
         entry: &Entry,
         source: &Path,
-        target: &Path,
+        to_dir: &Path,
         there: Option<&Entry>,
+        taken: &mut Names,
     ) -> io::Result<bool> {
-        let (Some(local_source), Some(local_target)) =
-            (self.from.local_path(source), self.to.local_path(target))
+        let target = to_dir.join(&entry.name);
+        let Some(local_source) = self
+            .from
+            .local_path(source)
+            .filter(|_| self.to.local_path(&target).is_some())
         else {
             if entry.is_dir {
                 self.tracker.skip();
                 return Ok(false);
             }
-            return self.file(source, target, there);
+            return self.file(entry, source, to_dir, there, taken);
         };
-        match there {
+        let place = match there {
             Some(there) if there.is_dir && !there.is_link => {
-                return Err(in_the_way(target, "a folder"));
+                return Err(in_the_way(&target, "a folder"));
             }
-            Some(_) if self.existing == Existing::Skip => {
+            Some(there) => self.place(entry, to_dir, there, taken)?,
+            None => Some(Place::Fresh(target)),
+        };
+        let local = |target: &Path| {
+            let local = self.to.local_path(target);
+            local.ok_or_else(|| io::Error::other("The target is not on the local disk"))
+        };
+        let local_target = match place {
+            None => {
                 self.tracker.skip();
                 return Ok(false);
             }
-            Some(_) => fs::remove_file(&local_target)?,
-            None => {}
-        }
+            Some(Place::Fresh(target)) => local(&target)?,
+            Some(Place::Over(target)) => {
+                let local_target = local(&target)?;
+                fs::remove_file(&local_target)?;
+                local_target
+            }
+        };
         std::os::unix::fs::symlink(fs::read_link(&local_source)?, &local_target)?;
         if self.moving {
             self.from.remove_file(source)?;
@@ -386,6 +519,35 @@ impl<'a> Mover<'a> {
             }
         }
     }
+}
+
+/// The entries of a target directory by their names.
+type Names = HashMap<OsString, Entry>;
+
+/// Where a file is written.
+enum Place {
+    /// Nothing is there.
+    Fresh(PathBuf),
+    /// Onto the file that is there.
+    Over(PathBuf),
+}
+
+/// `name (2).txt` for `name.txt`, with the first number that makes a name not taken.
+fn free_name(name: &OsStr, taken: &Names) -> OsString {
+    let whole = Path::new(name);
+    let stem = whole.file_stem().unwrap_or(name);
+    (2u32..)
+        .map(|number| {
+            let mut free = stem.to_owned();
+            free.push(format!(" ({number})"));
+            if let Some(extension) = whole.extension() {
+                free.push(".");
+                free.push(extension);
+            }
+            free
+        })
+        .find(|free| !taken.contains_key(free))
+        .unwrap_or_else(|| name.to_owned())
 }
 
 /// Copies a file of a backend to `to` on the local disk, which blocks.
@@ -657,6 +819,110 @@ mod tests {
         run(&Job::Copy(overwrite), &Tracker::default()).unwrap();
         assert_eq!(text(to.path().join("a.txt")), "alpha");
         assert_eq!(text(to.path().join("sub/b.txt")), "beta");
+    }
+
+    #[test]
+    fn an_older_file_is_overwritten_and_a_newer_one_is_left() {
+        let (from, to) = (TestDir::new(), TestDir::new());
+        let at = |path: PathBuf, seconds: u64| {
+            let when = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        };
+        for (name, coming, there) in [("fresh.txt", 2000, 1000), ("stale.txt", 1000, 2000)] {
+            fs::write(from.path().join(name), b"coming").unwrap();
+            fs::write(to.path().join(name), b"there").unwrap();
+            at(from.path().join(name), coming);
+            at(to.path().join(name), there);
+        }
+        let mut older = transfer(local(from.path()), local(to.path()), Existing::Older);
+        older.entries = Local.list(from.path()).unwrap();
+        let tracker = Tracker::default();
+        run(&Job::Copy(older), &tracker).unwrap();
+        assert_eq!(text(to.path().join("fresh.txt")), "coming");
+        assert_eq!(text(to.path().join("stale.txt")), "there");
+        assert_eq!((tracker.state().done, tracker.state().skipped), (1, 1));
+    }
+
+    #[test]
+    fn both_files_are_kept_under_a_name_that_is_free() {
+        let (from, to) = (TestDir::new(), TestDir::new());
+        for name in ["a.txt", "a (2).txt", "notes"] {
+            fs::write(from.path().join(name), format!("new {name}")).unwrap();
+        }
+        fs::write(to.path().join("a.txt"), b"old").unwrap();
+        fs::write(to.path().join("notes"), b"old").unwrap();
+        let mut keep = transfer(local(from.path()), local(to.path()), Existing::Rename);
+        keep.entries = Local.list(from.path()).unwrap();
+        keep.entries.sort_by(|a, b| a.name.cmp(&b.name));
+        run(&Job::Move(keep), &Tracker::default()).unwrap();
+
+        assert_eq!(text(to.path().join("a.txt")), "old");
+        assert_eq!(text(to.path().join("notes")), "old");
+        assert_eq!(text(to.path().join("notes (2)")), "new notes");
+        // `a (2).txt` went over first under its own name, so `a.txt` got the next one.
+        assert_eq!(text(to.path().join("a (2).txt")), "new a (2).txt");
+        assert_eq!(text(to.path().join("a (3).txt")), "new a.txt");
+        assert_eq!(fs::read_dir(from.path()).unwrap().count(), 0, "all moved");
+    }
+
+    #[test]
+    fn a_job_that_asks_waits_for_each_answer_or_takes_one_for_the_rest() {
+        let (from, to) = (TestDir::new(), TestDir::new());
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(from.path().join(name), b"new").unwrap();
+            fs::write(to.path().join(name), b"old").unwrap();
+        }
+        let mut ask = transfer(local(from.path()), local(to.path()), Existing::Ask);
+        ask.entries = Local.list(from.path()).unwrap();
+        ask.entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let tracker = Tracker::default();
+        let asked = |name: &str| loop {
+            match tracker.state().asking {
+                Some(clash) if clash.target.ends_with(name) => {
+                    assert_eq!(clash.coming.0, 3);
+                    break;
+                }
+                _ => thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        thread::scope(|scope| {
+            let job = scope.spawn(|| run(&Job::Copy(ask), &tracker));
+            // Not asked: nothing to answer.
+            tracker.answer(Existing::Overwrite, true);
+            asked("a.txt");
+            tracker.answer(Existing::Skip, false);
+            asked("b.txt");
+            tracker.answer(Existing::Overwrite, true);
+            job.join().unwrap().unwrap();
+        });
+        assert_eq!(text(to.path().join("a.txt")), "old");
+        assert_eq!(text(to.path().join("b.txt")), "new");
+        assert_eq!(
+            text(to.path().join("c.txt")),
+            "new",
+            "as for the one before"
+        );
+        assert_eq!(tracker.state().asking, None);
+
+        // Cancel is an answer too.
+        fs::write(to.path().join("a.txt"), b"old").unwrap();
+        let mut ask = transfer(local(from.path()), local(to.path()), Existing::Ask);
+        ask.entries = Local.list(from.path()).unwrap();
+        let tracker = Tracker::default();
+        thread::scope(|scope| {
+            let job = scope.spawn(|| run(&Job::Copy(ask), &tracker));
+            while tracker.state().asking.is_none() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            tracker.cancel();
+            assert_eq!(job.join().unwrap().unwrap_err().to_string(), CANCELLED);
+        });
+        assert_eq!(tracker.state().asking, None);
     }
 
     #[test]

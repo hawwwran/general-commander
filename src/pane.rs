@@ -1088,7 +1088,7 @@ pub fn grouped(number: u64) -> String {
     out
 }
 
-fn stamp(time: SystemTime) -> String {
+pub fn stamp(time: SystemTime) -> String {
     DateTime::<Local>::from(time)
         .format("%Y-%m-%d %H:%M")
         .to_string()

@@ -50,6 +50,12 @@ one. The panes stay free meanwhile; a copy to or from a server logs in once more
 itself. Closing the window of the panes while copies run leaves the queue's window up
 until they are through, and closing both stops them.
 
+Where a copy or a move finds files of the same names at the target, it asks first what
+to do with them: overwrite them, overwrite only those that are older than the file that
+comes, keep both (the new one as `name (2).txt`), skip them, or ask at each file. Asked
+at a file, the answer can be given for all that follow. Folders of the same name are
+merged. A copy in the background has nobody to ask, so it offers the other four.
+
 ## FTP
 
 Ctrl+F asks for a server: `ftp.example.org`, `user@ftp.example.org`, with `:port`, or a

@@ -14,6 +14,7 @@ use crate::app::{App, Message, Side};
 use crate::dialog;
 use crate::fs::ftp::{Failure, Ftp, Security, fake::FakeServer};
 use crate::fs::{Backend, Location, local::Local};
+use crate::ops::{self, Existing, Job, Transfer};
 use crate::pane;
 use crate::queue;
 use crate::testdir::TestDir;
@@ -948,4 +949,56 @@ fn shift_f4_asks_for_the_name_of_a_file_to_make() {
     ));
     listed(&mut app, Side::Left, 2, &here);
     assert!(screen(&app).find("todo.txt").is_ok());
+}
+
+#[test]
+fn a_copy_onto_files_that_are_there_offers_choices_and_can_ask_at_each() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    fs::write(left.path().join("a.txt"), b"new content").unwrap();
+    fs::write(right.path().join("a.txt"), b"old").unwrap();
+    let mut app = app(&left, &right);
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::F5);
+    keep(&app, "clash-choices");
+    {
+        let mut ui = screen(&app);
+        for choice in [
+            "Overwrite older",
+            "Keep both",
+            "Ask for each",
+            "Skip existing",
+        ] {
+            assert!(ui.find(choice).is_ok(), "{choice}");
+        }
+    }
+    // Enter is on Skip; one to the left of it is Ask.
+    key(&mut app, Named::ArrowLeft);
+    key(&mut app, Named::Enter);
+    let tracker = app.job_tracker().expect("the copy has started");
+    let transfer = Transfer {
+        from: Location::local(left.path().to_owned()),
+        entries: Local.list(left.path()).unwrap(),
+        to: Location::local(right.path().to_owned()),
+        existing: Existing::Ask,
+    };
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| ops::run(&Job::Copy(transfer), &tracker));
+        while tracker.state().asking.is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        keep(&app, "clash-question");
+        {
+            let mut ui = screen(&app);
+            assert!(ui.find("It is there already").is_ok());
+            assert!(ui.find("Overwrite if older").is_ok());
+        }
+        let _ = app.update(Message::Clash(Existing::Rename));
+        let done = job.join().unwrap().map_err(|err| err.to_string());
+        let _ = app.update(Message::JobDone(done));
+    });
+    assert_eq!(fs::read(right.path().join("a.txt")).unwrap(), b"old");
+    assert_eq!(
+        fs::read(right.path().join("a (2).txt")).unwrap(),
+        b"new content"
+    );
 }
