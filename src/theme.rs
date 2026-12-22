@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use iced::theme::Palette;
 use iced::widget::{button, container, text_input};
-use iced::{Border, Color, Shadow, Theme, Vector, color};
+use iced::{Border, Color, Theme, color};
 
 struct Colors {
     /// What the sides, the tabs and the bar lie on.
@@ -121,7 +121,8 @@ pub fn window(theme: &Theme) -> container::Style {
 }
 
 /// A side of the window, or the page of the viewer. The side the keys go to is raised
-/// off the window; a frame in the accent would read as a field being typed into.
+/// off the window (see [`halo`]); a frame in the accent would read as a field being
+/// typed into.
 pub fn side(theme: &Theme, active: bool) -> container::Style {
     let colors = colors(theme);
     container::Style {
@@ -129,11 +130,6 @@ pub fn side(theme: &Theme, active: bool) -> container::Style {
             color: colors.line,
             width: 1.0,
             radius: 10.0.into(),
-        },
-        shadow: if active {
-            raised(theme, 5.0, 18.0)
-        } else {
-            Shadow::default()
         },
         ..filled(
             if active {
@@ -146,20 +142,31 @@ pub fn side(theme: &Theme, active: bool) -> container::Style {
     }
 }
 
-/// The shadow of what stands above the window. A dark window needs more of it to show.
-fn raised(theme: &Theme, drop: f32, blur: f32) -> Shadow {
+/// One layer of the shadow around what is raised: a faint sheet, a little larger than
+/// the one inside it, so that the layers add up towards the middle.
+///
+/// Not a `Shadow`: Iced's software renderer draws that outside the bounds it redraws,
+/// where it is neither cleared nor clipped, and so it grows darker with every redraw.
+pub fn halo(theme: &Theme, on: bool, radius: f32) -> container::Style {
+    if !on {
+        return container::Style::default();
+    }
+    // A dark window needs more of it to show.
     let alpha = if theme.extended_palette().is_dark {
-        0.6
+        0.07
     } else {
-        0.22
+        0.022
     };
-    Shadow {
-        color: Color {
-            a: alpha,
-            ..Color::BLACK
-        },
-        offset: Vector::new(0.0, drop),
-        blur_radius: blur,
+    container::Style {
+        background: Some(
+            Color {
+                a: alpha,
+                ..Color::BLACK
+            }
+            .into(),
+        ),
+        border: rounded(radius),
+        ..container::Style::default()
     }
 }
 
@@ -187,7 +194,7 @@ pub fn row(theme: &Theme, cursor: bool, active: bool) -> container::Style {
     }
 }
 
-/// A tab. The one shown is a piece of the side under it, and raised with it.
+/// A tab. The one shown is a piece of the side under it.
 pub fn tab(theme: &Theme, status: button::Status, shown: bool, active: bool) -> button::Style {
     let colors = colors(theme);
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -204,11 +211,6 @@ pub fn tab(theme: &Theme, status: button::Status, shown: bool, active: bool) -> 
             color: line,
             width: 1.0,
             radius: 8.0.into(),
-        },
-        shadow: if shown && active {
-            raised(theme, 2.0, 8.0)
-        } else {
-            Shadow::default()
         },
         ..button::Style::default()
     }
@@ -304,7 +306,6 @@ pub fn card(theme: &Theme) -> container::Style {
             width: 1.0,
             radius: 12.0.into(),
         },
-        shadow: raised(theme, 8.0, 28.0),
         ..filled(colors.surface, colors.text)
     }
 }
