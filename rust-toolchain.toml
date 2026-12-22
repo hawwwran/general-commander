@@ -1,0 +1,5 @@
+# 1.100.1 was published 2026-11-27, past the 14-day minimum release age when pinned.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

@@ -1,0 +1,36 @@
+[package]
+name = "general-commander"
+description = "A two-pane file manager with FTP"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "AGPL-3.0-only"
+repository = "https://github.com/hawwwran/general-commander"
+publish = false
+
+# Every version is pinned exactly and was at least 14 days old when chosen;
+# scripts/check-dependency-age enforces the same for Cargo.lock.
+[dependencies]
+# The software renderer only, as in Tasket: a file list needs no GPU, and wgpu costs
+# several times the memory.
+iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "crisp", "tokio", "linux-theme-detection", "x11", "wayland", "advanced"] }
+# Tasket's widget picker for the dev build (`cargo dev`), from hwnhub's registry; a
+# release build never compiles it. It is the owner's own code, so a release of it is
+# taken at once (scripts/dependency-exceptions.toml).
+tasket-probe = { version = "=0.1.3", registry = "hwnhub", features = ["iced"], optional = true }
+tasket-probe-macros = { version = "=0.1.3", registry = "hwnhub", optional = true }
+
+[features]
+tasket = ["dep:tasket-probe", "dep:tasket-probe-macros"]
+
+[dev-dependencies]
+# Headless rendering for the view tests.
+iced_test = "=0.14.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

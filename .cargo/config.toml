@@ -1,0 +1,15 @@
+# Lean over fast: this project is built on a desktop that runs other things.
+[build]
+jobs = 2
+
+[env]
+RUST_TEST_THREADS = "2"
+
+# Tasket's widget picker (feature `tasket`) comes from the hwnhub channel's Cargo
+# registry: https://github.com/hawwwran/tasket
+[registries.hwnhub]
+index = "sparse+https://hawwwran.github.io/hwnhub/cargo/index/"
+
+[alias]
+# The app with the picker, which only a dev build can hold.
+dev = "run --features tasket"

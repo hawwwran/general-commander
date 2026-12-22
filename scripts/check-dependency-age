@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Fail when a locked dependency was published less than N days ago.
+
+Reads Cargo.lock, web/package-lock.json and server/composer.lock (each only if
+present) and looks up the publish time of every locked release in its registry
+(crates.io, npmjs.org, Packagist). A locked entry from anywhere else fails:
+its age cannot be checked, unless scripts/dependency-exceptions.toml names it
+as one of the owner's own crates.
+Cargo cannot enforce a minimum release age while resolving, so this check is
+what keeps a too-new transitive crate out. `--hold-back` pins each too-new
+crate to its newest old-enough semver-compatible release with
+`cargo update --precise` and repeats until the lock file is clean.
+
+Publish times of a released version never change, so lookups are cached in
+.tools/cache/dependency-age.json. A lookup that fails counts as a failure:
+an unknown age is not an acceptable age.
+
+`--check-yanked` also fails on a locked crate its author has yanked, unless
+scripts/dependency-exceptions.toml lists that exact release with a reason and
+a `review_after` date that has not passed. Yank state can change at any time,
+so this mode asks the index about every crate on every run.
+
+`--own-registries` asks no registry: it fails on a locked crate from anywhere
+but crates.io and the owner's own crates, and prints the registries of those
+the lock holds, one a line, for scripts/build-flatpak to vendor.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CACHE_FILE = ROOT / ".tools" / "cache" / "dependency-age.json"
+EXCEPTIONS_FILE = ROOT / "scripts" / "dependency-exceptions.toml"
+CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+NPM_REGISTRY = "https://registry.npmjs.org/"
+HTTP_HEADERS = {"User-Agent": "dependency-age-check"}
+
+
+class LookupFailed(Exception):
+    pass
+
+
+def http_get(url: str) -> bytes:
+    request = urllib.request.Request(url, headers=HTTP_HEADERS)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as reply:
+            return reply.read()
+    except (urllib.error.URLError, TimeoutError) as error:
+        raise LookupFailed(f"{url}: {error}") from error
+
+
+def parse_time(text: str) -> datetime:
+    parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def crates_index_path(name: str) -> str:
+    lower = name.lower()
+    if len(lower) == 1:
+        return f"1/{lower}"
+    if len(lower) == 2:
+        return f"2/{lower}"
+    if len(lower) == 3:
+        return f"3/{lower[0]}/{lower}"
+    return f"{lower[0:2]}/{lower[2:4]}/{lower}"
+
+
+def crate_publish_times(name: str) -> dict[str, str]:
+    """Publish time of every non-yanked version of a crate, from the sparse index."""
+    body = http_get(f"https://index.crates.io/{crates_index_path(name)}").decode()
+    times: dict[str, str] = {}
+    for line in body.splitlines():
+        entry = json.loads(line)
+        if entry.get("yanked"):
+            continue
+        if "pubtime" in entry:
+            times[entry["vers"]] = entry["pubtime"]
+    return times
+
+
+def crate_is_yanked(name: str, version: str) -> bool:
+    body = http_get(f"https://index.crates.io/{crates_index_path(name)}").decode()
+    for line in body.splitlines():
+        entry = json.loads(line)
+        if entry["vers"] == version:
+            return bool(entry.get("yanked"))
+    raise LookupFailed(f"{name} {version}: not in the crates.io index")
+
+
+def accepted_yanked_releases(today: datetime) -> tuple[set[tuple[str, str]], list[str]]:
+    """Yanked releases the project accepts, and complaints about stale entries."""
+    if not EXCEPTIONS_FILE.exists():
+        return set(), []
+    accepted: set[tuple[str, str]] = set()
+    complaints: list[str] = []
+    for entry in tomllib.loads(EXCEPTIONS_FILE.read_text()).get("yanked", []):
+        release = (entry["crate"], entry["version"])
+        if not entry.get("reason"):
+            complaints.append(f"yanked exception {release[0]} {release[1]} has no reason")
+        elif today.date() > entry["review_after"]:
+            complaints.append(
+                f"yanked exception {release[0]} {release[1]} was due for review "
+                f"after {entry['review_after']}"
+            )
+        else:
+            accepted.add(release)
+    return accepted, complaints
+
+
+def own_crates() -> set[tuple[str, str]]:
+    """(registry, name) of the owner's own crates, which need no age check."""
+    if not EXCEPTIONS_FILE.exists():
+        return set()
+    entries = tomllib.loads(EXCEPTIONS_FILE.read_text()).get("own", [])
+    return {(entry["registry"], name) for entry in entries for name in entry["crates"]}
+
+
+def locked_own_registries() -> set[str]:
+    lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
+    own = own_crates()
+    return {p["source"] for p in lock.get("package", []) if (p.get("source"), p["name"]) in own}
+
+
+def crate_publish_time_from_api(name: str, version: str) -> str:
+    """Fallback for index entries that predate the `pubtime` field."""
+    body = http_get(f"https://crates.io/api/v1/crates/{name}/{version}")
+    return json.loads(body)["version"]["created_at"]
+
+
+def npm_publish_times(name: str) -> dict[str, str]:
+    quoted = urllib.parse.quote(name, safe="@")
+    return json.loads(http_get(f"https://registry.npmjs.org/{quoted}"))["time"]
+
+
+def cargo_packages() -> list[tuple[str, str]]:
+    lock_path = ROOT / "Cargo.lock"
+    if not lock_path.exists():
+        return []
+    lock = tomllib.loads(lock_path.read_text())
+    own = own_crates()
+    packages = []
+    for package in lock.get("package", []):
+        source = package.get("source")
+        if source is None:
+            continue  # workspace member
+        if (source, package["name"]) in own:
+            continue
+        if source != CRATES_IO_SOURCE:
+            raise LookupFailed(
+                f"{package['name']} {package['version']} comes from {source}; "
+                "only crates.io releases have a checkable publish time"
+            )
+        packages.append((package["name"], package["version"]))
+    return packages
+
+
+def npm_packages() -> list[tuple[str, str]]:
+    lock_path = ROOT / "web" / "package-lock.json"
+    if not lock_path.exists():
+        return []
+    lock = json.loads(lock_path.read_text())
+    packages = []
+    for path, entry in lock.get("packages", {}).items():
+        if not path or entry.get("link"):
+            continue  # the root project itself
+        name = entry.get("name") or path.rpartition("node_modules/")[2]
+        version = entry.get("version", "")
+        resolved = entry.get("resolved", "")
+        # The tarball npm installs must be the release whose age is looked up.
+        tarball = f"{NPM_REGISTRY}{name}/-/{name.rpartition('/')[2]}-{version}.tgz"
+        if resolved != tarball:
+            raise LookupFailed(
+                f"npm {name} {version} comes from {resolved or 'an unknown source'}, "
+                f"expected {tarball}; only npmjs.org releases have a checkable publish time"
+            )
+        packages.append((name, version))
+    return packages
+
+
+def composer_packages() -> list[tuple[str, str, str]]:
+    """(name, version, commit the locked archive was built from)."""
+    lock_path = ROOT / "server" / "composer.lock"
+    if not lock_path.exists():
+        return []
+    lock = json.loads(lock_path.read_text())
+    return [
+        (package["name"], package["version"], package.get("dist", {}).get("reference", ""))
+        for section in ("packages", "packages-dev")
+        for package in lock.get(section, [])
+    ]
+
+
+def packagist_releases(name: str) -> dict[str, tuple[str, str]]:
+    """version -> (release time, commit) of every release Packagist lists.
+
+    The metadata is minified: an entry repeats only the keys that differ from
+    the entry before it, and "__unset" removes one.
+    """
+    body = json.loads(http_get(f"https://repo.packagist.org/p2/{name}.json"))
+    releases: dict[str, tuple[str, str]] = {}
+    merged: dict[str, object] = {}
+    for entry in body["packages"].get(name, []):
+        merged = {key: value for key, value in {**merged, **entry}.items() if value != "__unset"}
+        dist = merged.get("dist")
+        commit = dist.get("reference", "") if isinstance(dist, dict) else ""
+        releases[str(merged["version"])] = (str(merged.get("time", "")), commit)
+    return releases
+
+
+def release_number(version: str) -> tuple[int, ...] | None:
+    """Numeric parts of a plain release; None for a pre-release."""
+    core = version.split("+", 1)[0]
+    if "-" in core:
+        return None
+    try:
+        return tuple(int(part) for part in core.split("."))
+    except ValueError:
+        return None
+
+
+def semver_compatible(candidate: tuple[int, ...], current: tuple[int, ...]) -> bool:
+    """Cargo's caret rule: the leftmost non-zero component must match."""
+    for index, component in enumerate(current):
+        if component != 0 or index == len(current) - 1:
+            return candidate[: index + 1] == current[: index + 1]
+    return False
+
+
+def newest_old_enough(name: str, version: str, newest_allowed: datetime) -> str | None:
+    current = release_number(version)
+    if current is None:
+        return None
+    eligible = []
+    for candidate, published in crate_publish_times(name).items():
+        number = release_number(candidate)
+        if number is None or number >= current or not semver_compatible(number, current):
+            continue
+        if parse_time(published) <= newest_allowed:
+            eligible.append((number, candidate))
+    return max(eligible)[1] if eligible else None
+
+
+def hold_back(too_new: list[tuple[str, str]], newest_allowed: datetime) -> None:
+    """Pin each too-new crate to an older release where one exists.
+
+    A crate without an old-enough release, or one whose dependents need the
+    newer version, is left as it is; the check that follows reports it.
+    """
+    for name, version in too_new:
+        if (name, version) not in cargo_packages():
+            continue  # an earlier pin in this round already moved it
+        older = newest_old_enough(name, version, newest_allowed)
+        if older is None:
+            print(f"no old-enough compatible release of {name} below {version}", file=sys.stderr)
+            continue
+        command = ["cargo", "update", "-p", f"{name}@{version}", "--precise", older]
+        print(" ".join(command))
+        subprocess.run(command, cwd=ROOT, check=False)
+
+
+class PublishTimes:
+    def __init__(self) -> None:
+        self.cache: dict[str, str] = {}
+        if CACHE_FILE.exists():
+            self.cache = json.loads(CACHE_FILE.read_text())
+
+    def save(self) -> None:
+        CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CACHE_FILE.write_text(json.dumps(self.cache, indent=0, sort_keys=True))
+
+    def crate(self, name: str, version: str) -> str:
+        key = f"cargo:{name}@{version}"
+        if key not in self.cache:
+            times = crate_publish_times(name)
+            self.cache[key] = times.get(version) or crate_publish_time_from_api(name, version)
+        return self.cache[key]
+
+    def npm(self, name: str, version: str) -> str:
+        key = f"npm:{name}@{version}"
+        if key not in self.cache:
+            times = npm_publish_times(name)
+            if version not in times:
+                raise LookupFailed(f"npm {name}@{version}: no publish time in registry")
+            self.cache[key] = times[version]
+        return self.cache[key]
+
+    def composer(self, name: str, version: str, commit: str) -> str:
+        """The lock file's own `time` field is not trusted: the release must
+        exist on Packagist and be built from the commit that is locked."""
+        key = f"composer:{name}@{version}#{commit}"
+        if key not in self.cache:
+            released, listed_commit = packagist_releases(name).get(version, ("", ""))
+            if not released:
+                raise LookupFailed(f"composer {name} {version}: not a Packagist release")
+            if not commit or commit != listed_commit:
+                raise LookupFailed(
+                    f"composer {name} {version}: locked commit {commit or 'missing'} "
+                    f"is not the one Packagist lists ({listed_commit})"
+                )
+            self.cache[key] = released
+        return self.cache[key]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--min-age-days", type=int, default=14)
+    parser.add_argument("--list", action="store_true", help="print every release with its age")
+    parser.add_argument(
+        "--hold-back",
+        action="store_true",
+        help="pin too-new crates in Cargo.lock to older releases, then check again",
+    )
+    parser.add_argument(
+        "--check-yanked",
+        action="store_true",
+        help="also fail on yanked crates that dependency-exceptions.toml does not accept",
+    )
+    parser.add_argument(
+        "--own-registries",
+        action="store_true",
+        help="only check where the locked crates come from, and print the owner's registries",
+    )
+    args = parser.parse_args()
+
+    if args.own_registries:
+        try:
+            cargo_packages()
+        except LookupFailed as error:
+            print(f"FAIL {error}", file=sys.stderr)
+            return 1
+        for registry in sorted(locked_own_registries()):
+            print(registry)
+        return 0
+
+    now = datetime.now(timezone.utc)
+    newest_allowed = now - timedelta(days=args.min_age_days)
+
+    if args.hold_back:
+        # Holding one crate back can pull in a different too-new crate, so
+        # repeat until a round changes nothing.
+        previous_round: list[tuple[str, str]] | None = None
+        while True:
+            lookups = PublishTimes()
+            too_new = [
+                (name, version)
+                for name, version in cargo_packages()
+                if parse_time(lookups.crate(name, version)) > newest_allowed
+            ]
+            lookups.save()
+            if not too_new or too_new == previous_round:
+                break
+            hold_back(too_new, newest_allowed)
+            previous_round = too_new
+
+    publish_times = PublishTimes()
+    failures: list[str] = []
+    checked: list[tuple[str, str, str, datetime]] = []
+
+    def look_up(ecosystem: str, name: str, version: str, *source: str) -> None:
+        lookup = getattr(publish_times, {"cargo": "crate"}.get(ecosystem, ecosystem))
+        try:
+            checked.append((ecosystem, name, version, parse_time(lookup(name, version, *source))))
+        except (LookupFailed, KeyError, ValueError) as error:
+            failures.append(f"{ecosystem} {name} {version}: lookup failed: {error}")
+
+    try:
+        registry_packages: list[tuple[str, ...]] = [("cargo", n, v) for n, v in cargo_packages()]
+        registry_packages += [("npm", n, v) for n, v in npm_packages()]
+        registry_packages += [("composer", n, v, commit) for n, v, commit in composer_packages()]
+    except LookupFailed as error:
+        print(f"FAIL {error}", file=sys.stderr)
+        return 1
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda package: look_up(*package), registry_packages))
+    publish_times.save()
+
+    if args.check_yanked:
+        accepted, complaints = accepted_yanked_releases(now)
+        failures.extend(complaints)
+
+        def report_if_yanked(release: tuple[str, str]) -> None:
+            try:
+                if crate_is_yanked(*release) and release not in accepted:
+                    failures.append(f"cargo {release[0]} {release[1]}: yanked and not accepted")
+            except LookupFailed as error:
+                failures.append(f"cargo {release[0]} {release[1]}: yank lookup failed: {error}")
+
+        locked = cargo_packages()
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(report_if_yanked, locked))
+        for release in sorted(accepted - set(locked)):
+            failures.append(f"yanked exception {release[0]} {release[1]} is no longer locked")
+
+    for ecosystem, name, version, published in sorted(checked):
+        age_days = (now - published).days
+        if args.list:
+            print(f"{ecosystem:9} {name} {version} published {published:%Y-%m-%d} ({age_days} d)")
+        if published > newest_allowed:
+            failures.append(
+                f"{ecosystem} {name} {version}: published {published:%Y-%m-%d}, "
+                f"{age_days} days old, minimum is {args.min_age_days}"
+            )
+
+    for failure in sorted(failures):
+        print(f"FAIL {failure}", file=sys.stderr)
+    counts = {
+        ecosystem: sum(1 for entry in checked if entry[0] == ecosystem)
+        for ecosystem in ("cargo", "npm", "composer")
+    }
+    print(
+        f"dependency age: {counts['cargo']} cargo, {counts['npm']} npm, "
+        f"{counts['composer']} composer releases checked, {len(failures)} failures "
+        f"(minimum age {args.min_age_days} days)"
+    )
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

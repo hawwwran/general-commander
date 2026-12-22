@@ -1,0 +1,30 @@
+# Exceptions to the dependency rules, read by scripts/check-dependency-age.
+#
+# [[yanked]]: yanked crate releases the lock file is allowed to hold (checked
+# with --check-yanked). Each entry needs a reason and a date after which the
+# check fails until the entry is reviewed.
+#
+# [[own]]: crates of the owner's own, by name, from a registry other than
+# crates.io, which can tell no publish time. The lock file may hold them
+# without an age check.
+
+[[yanked]]
+crate = "owned_ttf_parser"
+version = "0.25.1"
+review_after = 2026-12-25
+reason = """
+Iced's winit brings it in through sctk-adwaita and ab_glyph, which asks for \
+^0.25. On 2026-12-11 the author yanked 0.25.0 and 0.25.1 and published 0.25.2, \
+which closes a soundness hole in a public field (changelog: moving \
+`PreParsedSubtables::face` and then using the subtables). Every candidate is \
+either yanked or younger than the 14-day minimum release age, so 0.25.1, in \
+use since 2025-07, is held until 0.25.2 turns 14 days old on 2026-12-25."""
+
+[[own]]
+registry = "sparse+https://hawwwran.github.io/hwnhub/cargo/index/"
+crates = ["tasket-probe", "tasket-probe-macros"]
+reason = """
+Tasket's widget picker, which only the dev build compiles (feature `tasket`). \
+It is the owner's own code, so the minimum release age, which guards against a \
+third party's hijacked release, is not asked of it: decided by the owner on \
+2026-12-22. Any other crate from that registry fails like any other source."""
