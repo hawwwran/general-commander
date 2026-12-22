@@ -16,6 +16,7 @@ mod spawn;
 #[cfg(test)]
 mod testdir;
 mod theme;
+mod trust;
 mod ui;
 #[cfg(test)]
 mod view_tests;

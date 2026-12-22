@@ -19,7 +19,7 @@ use crate::connect::{self, Plan};
 use crate::dialog::{self, Dialog};
 use crate::editor;
 use crate::edits::{Edits, Upload};
-use crate::fs::ftp::{Failure, Security};
+use crate::fs::ftp::{Failure, Fingerprint, Security};
 use crate::fs::{self, Entry, Location};
 use crate::launcher;
 use crate::netrc::Netrc;
@@ -27,6 +27,7 @@ use crate::ops::{self, Existing, Job, Tracker, Transfer};
 use crate::pane::{self, Motion, Pane};
 use crate::scratch;
 use crate::theme;
+use crate::trust::Trust;
 use crate::ui::{here, plain};
 use crate::viewer::{self, Viewer};
 
@@ -116,6 +117,8 @@ enum Pending {
     Password(Side, Plan),
     /// Whether to log in without encryption, after encryption failed.
     Unencrypted(Side, Plan),
+    /// Whether to take the certificate of that fingerprint for the server's.
+    Trust(Side, Plan, Fingerprint),
 }
 
 /// A remote file being copied to the local disk, and what it is wanted for.
@@ -167,6 +170,7 @@ pub struct App {
     connect_attempts: u64,
     /// The `.netrc` the logins are read from, each time a connection is asked for.
     netrc: Option<PathBuf>,
+    trust: Trust,
     edits: Edits,
     #[cfg(feature = "tasket")]
     probe: tasket_probe::Probe,
@@ -181,6 +185,7 @@ impl App {
         let (right, list_right) = Pane::new(Location::local(home));
         let mut app = Self::with(left, right);
         app.netrc = Netrc::path();
+        app.trust = Trust::of_user();
         let tasks = Task::batch([
             list_left.map(|message| Message::Pane(Side::Left, message)),
             list_right.map(|message| Message::Pane(Side::Right, message)),
@@ -191,7 +196,8 @@ impl App {
         (app, tasks)
     }
 
-    /// Without the user's `.netrc`: a test must not depend on it, nor show what is in it.
+    /// Without the user's `.netrc` and trusted certificates: a test must not depend on
+    /// them, show what is in them or add to them.
     #[cfg(test)]
     pub fn showing(left: Location, right: Location) -> Self {
         Self::with(Pane::new(left).0, Pane::new(right).0)
@@ -200,6 +206,12 @@ impl App {
     #[cfg(test)]
     pub fn reading_netrc(mut self, path: PathBuf) -> Self {
         self.netrc = Some(path);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn keeping_trust_in(mut self, file: PathBuf) -> Self {
+        self.trust = Trust::at(file);
         self
     }
 
@@ -212,6 +224,7 @@ impl App {
             local_before: [None, None],
             connect_attempts: 0,
             netrc: None,
+            trust: Trust::nowhere(),
             edits: Edits::default(),
             #[cfg(feature = "tasket")]
             probe: tasket_probe::Probe::new(),
@@ -671,11 +684,18 @@ impl App {
             }
         };
         if !plan.needs_password {
-            return self.connect(side, plan, Security::Tls);
+            return self.connect_encrypted(side, plan);
         }
         let line = format!("Password of {} at {}", plan.account.user, plan.account.host);
         let dialog = Dialog::secret("Connect to FTP", &line, "Connect");
         self.ask(dialog, Pending::Password(side, plan))
+    }
+
+    /// With the certificates the user trusts for the server, should its own fail the
+    /// check.
+    fn connect_encrypted(&mut self, side: Side, plan: Plan) -> Task<Message> {
+        let trusted = self.trust.trusted(&plan.account.host, plan.account.port);
+        self.connect(side, plan, Security::Tls(trusted))
     }
 
     fn connect(&mut self, side: Side, plan: Plan, security: Security) -> Task<Message> {
@@ -685,7 +705,7 @@ impl App {
             attempt,
             side,
             plan: plan.clone(),
-            security,
+            security: security.clone(),
         }));
         Task::perform(connect::open(plan, security), move |opened| {
             Message::Connected(attempt, opened)
@@ -710,7 +730,31 @@ impl App {
                 self.open(side, location)
             }
             // Never without asking: the password would go over the network as it is.
-            Err(Failure::Unsecured(why)) if connecting.security == Security::Tls => {
+            // Encrypted, though with nobody vouching for the other end: better than not
+            // encrypted, and the user's to decide.
+            Err(Failure::Untrusted { why, fingerprint }) => {
+                let account = &connecting.plan.account;
+                let host = &account.host;
+                let mut lines = vec![format!(
+                    "The certificate of {host} failed the check: {why}."
+                )];
+                if !self.trust.trusted(host, account.port).is_empty() {
+                    lines.push(
+                        "This is not the certificate you trusted for this server before."
+                            .to_owned(),
+                    );
+                }
+                lines.push(format!("Its SHA-256 fingerprint is {fingerprint}"));
+                lines.push(format!(
+                    "Trust this certificate for {host}? The connection is then encrypted, \
+                     and the app asks again should the server show another certificate."
+                ));
+                // Enter is on Cancel.
+                let dialog =
+                    Dialog::confirm("Certificate not trusted", lines, &["Trust and connect"], 1);
+                self.ask(dialog, Pending::Trust(side, connecting.plan, fingerprint))
+            }
+            Err(Failure::Unsecured(why)) if matches!(connecting.security, Security::Tls(_)) => {
                 let host = &connecting.plan.account.host;
                 let lines = vec![
                     format!("The connection to {host} could not be encrypted:"),
@@ -766,7 +810,14 @@ impl App {
             }
             Pending::Password(side, mut plan) => {
                 plan.account.password = input.unwrap_or_default();
-                self.connect(side, plan, Security::Tls)
+                self.connect_encrypted(side, plan)
+            }
+            Pending::Trust(side, plan, fingerprint) => {
+                // Not kept, as on a disk that is full, it is trusted for this login and
+                // asked about at the next.
+                let account = &plan.account;
+                let _ = self.trust.trust(&account.host, account.port, fingerprint);
+                self.connect(side, plan, Security::Tls(vec![fingerprint]))
             }
             Pending::Unencrypted(side, plan) => self.connect(side, plan, Security::Plain),
         }

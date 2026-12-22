@@ -31,10 +31,13 @@ listed to pick from, and the login the address leaves out is taken from there. A
 that nothing gives is asked for. Without any login the app logs in as `anonymous`.
 
 The connection is encrypted with explicit TLS and the server's certificate is checked
-against the certificate authorities of the system. When that fails the app says why and
-asks before it logs in without encryption; a pane on such a connection says "not
-encrypted" in its header. A server with a certificate of its own making can so far be
-used only that way.
+against the certificate authorities of the system. A certificate that fails the check,
+because it is self-signed, expired or issued for another name, is shown with the reason
+and its SHA-256 fingerprint: once you trust it, the app connects encrypted and keeps the
+fingerprint in `~/.config/general-commander/trusted-certificates`. It asks again only when
+the server shows another certificate. A server with no TLS at all is logged in to without
+encryption only after you agree, and a pane on such a connection says "not encrypted" in
+its header.
 
 F3, F4 and Enter on a remote file work on a copy in `~/.cache/general-commander`, which
 is removed when the app ends. A file opened with F4 is uploaded each time the editor

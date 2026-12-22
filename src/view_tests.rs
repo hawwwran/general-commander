@@ -11,10 +11,11 @@ use iced_test::Simulator;
 
 use crate::app::{App, Message, Side};
 use crate::dialog;
-use crate::fs::ftp::{Failure, fake::FakeServer};
+use crate::fs::ftp::{Failure, Ftp, Security, fake::FakeServer};
 use crate::fs::{Backend, Location, local::Local};
 use crate::pane;
 use crate::testdir::TestDir;
+use crate::trust::Trust;
 
 const WINDOW: Size = Size::new(900.0, 400.0);
 
@@ -47,7 +48,9 @@ fn screen(app: &App) -> Simulator<'_, Message> {
 fn keep(app: &App, name: &str) {
     if let Some(dir) = std::env::var_os("GENERAL_COMMANDER_SNAPSHOTS") {
         let path = std::path::Path::new(&dir).join(name);
-        let _ = fs::remove_file(path.with_extension("png"));
+        // Iced adds the renderer to the name, and compares with a file that is there
+        // in place of writing a new one.
+        let _ = fs::remove_file(path.with_file_name(format!("{name}-tiny-skia.png")));
         screen(app)
             .snapshot(&Theme::Light)
             .unwrap()
@@ -424,4 +427,60 @@ fn a_download_that_fails_says_so_under_the_pane() {
     assert!(app.viewer().is_none());
     assert!(screen(&app).find("F5 Copy").is_ok());
     assert!(screen(&app).find("Working").is_err());
+}
+
+#[test]
+fn a_certificate_that_fails_the_check_is_trusted_when_the_user_says_so() {
+    let (left, right, home) = (TestDir::new(), TestDir::new(), TestDir::new());
+    let server = FakeServer::start_with_tls();
+    let kept = home.path().join("trusted-certificates");
+    let mut app = app(&left, &right).keeping_trust_in(kept.clone());
+    let port = server.account().port;
+    let connect = |app: &mut App| {
+        ctrl(app, "f");
+        dialog(
+            app,
+            dialog::Message::Typed(format!("user@127.0.0.1:{port}")),
+        );
+        dialog(app, dialog::Message::Submitted);
+        dialog(app, dialog::Message::Typed("secret".to_owned()));
+        dialog(app, dialog::Message::Submitted);
+    };
+
+    connect(&mut app);
+    let refused = Ftp::connect(server.account(), Security::Tls(Vec::new())).unwrap_err();
+    let Failure::Untrusted { fingerprint, .. } = refused.clone() else {
+        panic!("{refused:?} is not about the certificate");
+    };
+    let _ = app.update(Message::Connected(1, Err(refused)));
+    keep(&app, "certificate");
+    {
+        let mut ui = screen(&app);
+        assert!(ui.find("Trust and connect").is_ok());
+        assert!(ui.find("Connect unencrypted").is_err());
+        assert!(
+            ui.find("This is not the certificate you trusted for this server before.")
+                .is_err()
+        );
+    }
+    dialog(&mut app, dialog::Message::Pressed(0));
+    assert!(screen(&app).find("Connecting").is_ok());
+    assert_eq!(
+        Trust::at(kept.clone()).trusted("127.0.0.1", port),
+        [fingerprint]
+    );
+    key(&mut app, Named::Escape);
+
+    // The server shows another certificate than the one that was trusted.
+    connect(&mut app);
+    let another = Failure::Untrusted {
+        why: "it has expired".to_owned(),
+        fingerprint: "1".repeat(64).parse().unwrap(),
+    };
+    let _ = app.update(Message::Connected(3, Err(another)));
+    let mut ui = screen(&app);
+    assert!(
+        ui.find("This is not the certificate you trusted for this server before.")
+            .is_ok()
+    );
 }

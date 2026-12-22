@@ -986,6 +986,7 @@ dependencies = [
 name = "general-commander"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "chrono",
  "iced",
  "iced_test",

@@ -202,7 +202,7 @@ mod tests {
             .unwrap();
 
         let planned = plan(&format!("127.0.0.1:{port}"), &netrc).unwrap();
-        let encrypted = runtime.block_on(open(planned.clone(), Security::Tls));
+        let encrypted = runtime.block_on(open(planned.clone(), Security::Tls(Vec::new())));
         assert!(
             matches!(encrypted, Err(Failure::Unsecured(_))),
             "{encrypted:?}"

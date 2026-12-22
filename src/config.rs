@@ -14,12 +14,17 @@ pub fn value(key: &str) -> Option<String> {
     parse(&text, key)
 }
 
-fn path() -> Option<PathBuf> {
+/// The directory of the app's files in the user's config directory.
+pub fn dir() -> Option<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => std::env::home_dir()?.join(".config"),
     };
-    Some(base.join("general-commander").join("config"))
+    Some(base.join("general-commander"))
+}
+
+fn path() -> Option<PathBuf> {
+    Some(dir()?.join("config"))
 }
 
 /// The last line that sets `key`, without quotes around the value. None for a key that

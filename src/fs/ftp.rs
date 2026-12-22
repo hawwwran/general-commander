@@ -5,9 +5,12 @@
 //! a call the backend asks whether the server is still there, and logs in again when it
 //! is not.
 //!
-//! The connection is encrypted (explicit TLS, checked against the certificate authorities
-//! of the system) unless [`Security::Plain`] is asked for, which the app does only after
-//! the user said so.
+//! The connection is encrypted (explicit TLS) unless [`Security::Plain`] is asked for,
+//! which the app does only after the user said so. The server's certificate is checked
+//! against the certificate authorities of the system. One that fails the check is taken
+//! all the same when its fingerprint is among those the user trusts for the server: the
+//! connection is then encrypted, and whether the other end is the server the user means
+//! rests on the user having accepted that very certificate before.
 
 #[cfg(test)]
 pub mod fake;
@@ -16,11 +19,20 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use suppaftp::list::ListParser;
-use suppaftp::rustls::{ClientConfig, RootCertStore};
+use suppaftp::rustls::client::WebPkiServerVerifier;
+use suppaftp::rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
+use suppaftp::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use suppaftp::rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore,
+    SignatureScheme,
+};
 use suppaftp::types::{FileType, Response};
 use suppaftp::{FtpError, Mode, RustlsConnector, RustlsFtpStream};
 
@@ -56,9 +68,60 @@ impl fmt::Debug for Account {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The SHA-256 of a certificate, which tells it from every other one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Fingerprint([u8; 32]);
+
+impl Fingerprint {
+    fn of(certificate: &CertificateDer<'_>) -> Self {
+        let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, certificate);
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(hash.as_ref());
+        Self(bytes)
+    }
+}
+
+/// `3f9a 01bc ...`: sixteen groups of four, as it is shown to the user and kept.
+impl fmt::Display for Fingerprint {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, pair) in self.0.chunks(2).enumerate() {
+            let gap = if index == 0 { "" } else { " " };
+            write!(out, "{gap}{:02x}{:02x}", pair[0], pair[1])?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Fingerprint {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{self}")
+    }
+}
+
+impl FromStr for Fingerprint {
+    type Err = ();
+
+    fn from_str(text: &str) -> Result<Self, ()> {
+        let digits: Vec<u32> = text
+            .chars()
+            .filter(|character| !character.is_whitespace() && *character != ':')
+            .map(|character| character.to_digit(16).ok_or(()))
+            .collect::<Result<_, _>>()?;
+        let bytes: Vec<u8> = digits
+            .chunks(2)
+            .map(|pair| (pair[0] * 16 + pair.get(1).copied().unwrap_or(0)) as u8)
+            .collect();
+        if digits.len() != 64 {
+            return Err(());
+        }
+        bytes.try_into().map(Self).map_err(drop)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Security {
-    Tls,
+    /// Encrypted. A certificate that fails the check passes when it is one of these.
+    Tls(Vec<Fingerprint>),
     /// The password and the files go over the network as they are.
     Plain,
 }
@@ -67,6 +130,12 @@ pub enum Security {
 pub enum Failure {
     /// The server is there and the connection could not be encrypted; why.
     Unsecured(String),
+    /// The server offers encryption with a certificate that fails the check and that
+    /// the user has not accepted.
+    Untrusted {
+        why: String,
+        fingerprint: Fingerprint,
+    },
     Other(String),
 }
 
@@ -74,6 +143,9 @@ impl fmt::Display for Failure {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsecured(why) => write!(out, "The connection could not be encrypted: {why}"),
+            Self::Untrusted { why, .. } => {
+                write!(out, "The certificate of the server is not trusted: {why}")
+            }
             Self::Other(why) => out.write_str(why),
         }
     }
@@ -82,7 +154,7 @@ impl fmt::Display for Failure {
 pub struct Ftp {
     account: Account,
     /// None for a connection that is not encrypted.
-    tls: Option<Arc<ClientConfig>>,
+    tls: Option<Tls>,
     session: Mutex<Option<Session>>,
 }
 
@@ -110,7 +182,7 @@ impl Ftp {
             return Err(Failure::Other(why.to_owned()));
         }
         let tls = match security {
-            Security::Tls => Some(tls_config().map_err(Failure::Unsecured)?),
+            Security::Tls(trusted) => Some(Tls::new(trusted).map_err(Failure::Unsecured)?),
             Security::Plain => None,
         };
         let mut session = open(&account, tls.as_ref())?;
@@ -212,33 +284,159 @@ fn other(err: FtpError) -> Failure {
     Failure::Other(said(err).to_string())
 }
 
-fn tls_config() -> Result<Arc<ClientConfig>, String> {
-    let mut roots = RootCertStore::empty();
-    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    if roots.is_empty() {
-        return Err("no certificate authorities were found on this system".to_owned());
-    }
-    let provider = Arc::new(suppaftp::rustls::crypto::aws_lc_rs::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|err| err.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Arc::new(config))
+/// How the connections of one backend are encrypted.
+struct Tls {
+    config: Arc<ClientConfig>,
+    check: Arc<Check>,
 }
 
-fn open(account: &Account, tls: Option<&Arc<ClientConfig>>) -> Result<Session, Failure> {
+impl Tls {
+    fn new(trusted: Vec<Fingerprint>) -> Result<Self, String> {
+        let mut roots = RootCertStore::empty();
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        if roots.is_empty() {
+            return Err("no certificate authorities were found on this system".to_owned());
+        }
+        let provider = Arc::new(suppaftp::rustls::crypto::aws_lc_rs::default_provider());
+        let authorities =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+                .build()
+                .map_err(|err| err.to_string())?;
+        let check = Arc::new(Check {
+            authorities,
+            trusted,
+            refused: Mutex::default(),
+        });
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|err| err.to_string())?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::clone(&check) as Arc<dyn ServerCertVerifier>)
+            .with_no_client_auth();
+        Ok(Self {
+            config: Arc::new(config),
+            check,
+        })
+    }
+}
+
+/// The check of a server's certificate: the authorities decide, and where they say no,
+/// a certificate the user trusts for this server passes.
+///
+/// Only the verdict on the certificate is overridden. That the server holds the key of
+/// the certificate is checked as ever, so a trusted certificate cannot be shown by
+/// someone who merely copied it.
+#[derive(Debug)]
+struct Check {
+    authorities: Arc<WebPkiServerVerifier>,
+    trusted: Vec<Fingerprint>,
+    /// The certificate turned down last, to ask the user about.
+    refused: Mutex<Option<(Fingerprint, CertificateError)>>,
+}
+
+impl ServerCertVerifier for Check {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        let verdict = self.authorities.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        );
+        let Err(TlsError::InvalidCertificate(why)) = &verdict else {
+            return verdict;
+        };
+        let fingerprint = Fingerprint::of(end_entity);
+        if self.trusted.contains(&fingerprint) {
+            return Ok(ServerCertVerified::assertion());
+        }
+        let mut refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+        *refused = Some((fingerprint, why.clone()));
+        verdict
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.authorities
+            .verify_tls12_signature(message, certificate, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.authorities
+            .verify_tls13_signature(message, certificate, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.authorities.supported_verify_schemes()
+    }
+}
+
+/// Why a certificate failed the check, in words for the user.
+fn why_untrusted(why: &CertificateError, host: &str) -> String {
+    match why {
+        CertificateError::NotValidForNameContext { presented, .. } if !presented.is_empty() => {
+            format!("it was issued for {}, not for {host}", presented.join(", "))
+        }
+        CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
+            format!("it was not issued for {host}")
+        }
+        CertificateError::UnknownIssuer => {
+            "it is not signed by an authority this system trusts".to_owned()
+        }
+        CertificateError::Expired | CertificateError::ExpiredContext { .. } => {
+            "it has expired".to_owned()
+        }
+        other => {
+            let said = format!("{other:?}");
+            // What `openssl req -x509` makes without further options, and so what many
+            // a home server shows. The check has no variant of its own for it.
+            if said.contains("CaUsedAsEndEntity") {
+                "it is marked as the certificate of an authority, not of a server".to_owned()
+            } else {
+                format!("the check said {said}")
+            }
+        }
+    }
+}
+
+fn open(account: &Account, tls: Option<&Tls>) -> Result<Session, Failure> {
     let socket = reach(&account.host, account.port)
         .map_err(|err| Failure::Other(format!("{} cannot be reached: {err}", account.host)))?;
     let over_ipv6 = socket.peer_addr().is_ok_and(|address| address.is_ipv6());
     let mut stream = RustlsFtpStream::connect_with_stream(socket)
         .map_err(other)?
         .passive_stream_builder(data_socket);
-    if let Some(config) = tls {
+    if let Some(tls) = tls {
         // Before the login, so that the password is not sent in the clear.
+        let connector = RustlsConnector::from(Arc::clone(&tls.config));
         stream = stream
-            .into_secure(RustlsConnector::from(Arc::clone(config)), &account.host)
-            .map_err(|err| Failure::Unsecured(why_unsecured(err)))?;
+            .into_secure(connector, &account.host)
+            .map_err(|err| {
+                let refused = tls.check.refused.lock().map(|mut refused| refused.take());
+                match refused {
+                    Ok(Some((fingerprint, why))) => Failure::Untrusted {
+                        why: why_untrusted(&why, &account.host),
+                        fingerprint,
+                    },
+                    _ => Failure::Unsecured(why_unsecured(err)),
+                }
+            })?;
     }
     stream
         .login(account.user.as_str(), account.password.as_str())
@@ -608,12 +806,70 @@ mod tests {
     fn a_wrong_password_and_a_server_without_tls_are_told_apart() {
         let server = FakeServer::start();
         let mut account = server.account();
-        let unsecured = Ftp::connect(account.clone(), Security::Tls).unwrap_err();
+        let unsecured = Ftp::connect(account.clone(), Security::Tls(Vec::new())).unwrap_err();
         assert!(matches!(unsecured, Failure::Unsecured(_)), "{unsecured}");
 
         account.password = "wrong".to_owned();
         let refused = Ftp::connect(account, Security::Plain).unwrap_err();
         assert_eq!(refused, Failure::Other("530 Login incorrect".to_owned()));
+    }
+
+    #[test]
+    fn a_certificate_nobody_vouches_for_is_taken_once_it_is_trusted() {
+        let server = FakeServer::start_with_tls();
+        fs::write(server.root().join("notes.txt"), b"over tls").unwrap();
+
+        let refused = Ftp::connect(server.account(), Security::Tls(Vec::new())).unwrap_err();
+        let Failure::Untrusted { why, fingerprint } = refused else {
+            panic!("{refused:?} is not about the certificate");
+        };
+        assert_eq!(why, "it is not signed by an authority this system trusts");
+        assert_eq!(server.logins(), 0, "the password was not sent");
+
+        let other: Fingerprint = "0".repeat(64).parse().unwrap();
+        let still = Ftp::connect(server.account(), Security::Tls(vec![other]));
+        assert!(matches!(still, Err(Failure::Untrusted { .. })));
+
+        let (ftp, _) = Ftp::connect(server.account(), Security::Tls(vec![fingerprint])).unwrap();
+        assert_eq!(ftp.caution(), None);
+        assert_eq!(
+            names(&ftp.list(Path::new("/")).unwrap()),
+            [("notes.txt".to_owned(), false)]
+        );
+        let mut down = Vec::new();
+        ftp.read(Path::new("/notes.txt"), &mut down, &mut |_| Ok(()))
+            .unwrap();
+        assert_eq!(down, b"over tls");
+        ftp.write(Path::new("/up.txt"), &mut &b"sent"[..], &mut |_| Ok(()))
+            .unwrap();
+        assert_eq!(fs::read(server.root().join("up.txt")).unwrap(), b"sent");
+    }
+
+    #[test]
+    fn a_fingerprint_reads_back_as_it_is_written() {
+        let text =
+            "3f9a 01bc 3f9a 01bc 3f9a 01bc 3f9a 01bc 3f9a 01bc 3f9a 01bc 3f9a 01bc 3f9a 01bc";
+        let fingerprint: Fingerprint = text.parse().unwrap();
+        assert_eq!(fingerprint.to_string(), text);
+        assert_eq!(text.replace(' ', ":").parse(), Ok(fingerprint));
+        assert!("3f9a".parse::<Fingerprint>().is_err());
+        assert!("z".repeat(64).parse::<Fingerprint>().is_err());
+    }
+
+    #[test]
+    fn why_a_certificate_failed_is_said_in_plain_words() {
+        let for_other_names = CertificateError::NotValidForNameContext {
+            expected: ServerName::try_from("ftp.example.org").unwrap(),
+            presented: vec!["*.hosting.example".to_owned()],
+        };
+        assert_eq!(
+            why_untrusted(&for_other_names, "ftp.example.org"),
+            "it was issued for *.hosting.example, not for ftp.example.org"
+        );
+        assert_eq!(
+            why_untrusted(&CertificateError::Expired, "x"),
+            "it has expired"
+        );
     }
 
     #[test]
@@ -652,7 +908,7 @@ mod tests {
             user: variable("FTP_CHECK_USER"),
             password: variable("FTP_CHECK_PASSWORD"),
         };
-        let (ftp, start) = Ftp::connect(account, Security::Tls).unwrap();
+        let (ftp, start) = Ftp::connect(account, Security::Tls(Vec::new())).unwrap();
         assert_eq!(ftp.caution(), None);
         let entries = ftp.list(&start).unwrap();
         println!(

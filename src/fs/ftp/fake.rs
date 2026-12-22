@@ -1,8 +1,9 @@
 //! An FTP server for the tests: a directory of its own on the local disk, served on a
-//! port of this machine. It knows the commands the backend sends and no encryption.
+//! port of this machine. It knows the commands the backend sends. Started with TLS, it
+//! shows a certificate of its own making, which no authority vouches for.
 
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -10,12 +11,19 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use chrono::{DateTime, Local, Utc};
+use suppaftp::rustls::pki_types::pem::PemObject;
+use suppaftp::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use suppaftp::rustls::{ServerConfig, ServerConnection, StreamOwned};
 
 use super::{Account, Ftp, Security};
 use crate::testdir::TestDir;
 
 pub const USER: &str = "user";
 pub const PASSWORD: &str = "secret";
+
+/// Made for these tests alone: `openssl req -x509 -newkey ec`, good for a hundred years.
+const CERTIFICATE: &[u8] = include_bytes!("fake-cert.pem");
+const KEY: &[u8] = include_bytes!("fake-key.pem");
 
 pub struct FakeServer {
     root: TestDir,
@@ -27,6 +35,8 @@ struct Shared {
     root: PathBuf,
     /// Directories are listed with `MLSD` too, not with `LIST` alone.
     mlsd: bool,
+    /// Set for a server that knows `AUTH TLS`.
+    tls: Option<Arc<ServerConfig>>,
     stopped: AtomicBool,
     logins: AtomicUsize,
     controls: Mutex<Vec<TcpStream>>,
@@ -34,20 +44,34 @@ struct Shared {
 
 impl FakeServer {
     pub fn start() -> Self {
-        Self::serving(false)
+        Self::serving(false, None)
     }
 
     pub fn start_with_mlsd() -> Self {
-        Self::serving(true)
+        Self::serving(true, None)
     }
 
-    fn serving(mlsd: bool) -> Self {
+    pub fn start_with_tls() -> Self {
+        let provider = Arc::new(suppaftp::rustls::crypto::aws_lc_rs::default_provider());
+        let certificate = CertificateDer::from_pem_slice(CERTIFICATE).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(KEY).unwrap();
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .unwrap();
+        Self::serving(false, Some(Arc::new(config)))
+    }
+
+    fn serving(mlsd: bool, tls: Option<Arc<ServerConfig>>) -> Self {
         let root = TestDir::new();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let shared = Arc::new(Shared {
             root: root.path().to_owned(),
             mlsd,
+            tls,
             stopped: AtomicBool::new(false),
             logins: AtomicUsize::new(0),
             controls: Mutex::default(),
@@ -60,7 +84,13 @@ impl FakeServer {
                 }
                 let shared = Arc::clone(&accepting);
                 thread::spawn(move || {
+                    let closing = control.try_clone();
                     let _ = Connection::new(shared).serve(control);
+                    // The copy kept for `hang_up` would hold the connection open, and a
+                    // client that a failed handshake left waiting would wait on.
+                    if let Ok(socket) = closing {
+                        let _ = socket.shutdown(Shutdown::Both);
+                    }
                 });
             }
         });
@@ -106,6 +136,70 @@ impl Drop for FakeServer {
     }
 }
 
+/// A connection as it is, or under TLS.
+enum Wire {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
+}
+
+impl Wire {
+    fn secured(socket: TcpStream, config: &Arc<ServerConfig>) -> io::Result<Self> {
+        let session = ServerConnection::new(Arc::clone(config)).map_err(io::Error::other)?;
+        Ok(Self::Tls(Box::new(StreamOwned::new(session, socket))))
+    }
+
+    /// Tells the other end that nothing more comes, which under TLS takes a message.
+    fn end(mut self) -> io::Result<()> {
+        if let Self::Tls(stream) = &mut self {
+            stream.conn.send_close_notify();
+        }
+        self.flush()
+    }
+
+    fn line(&mut self) -> io::Result<Option<String>> {
+        let mut line = Vec::new();
+        let mut byte = [0u8];
+        while self.read(&mut byte)? == 1 {
+            if byte[0] == b'\n' {
+                let line = String::from_utf8_lossy(&line);
+                return Ok(Some(line.trim_end_matches('\r').to_owned()));
+            }
+            line.push(byte[0]);
+        }
+        Ok(None)
+    }
+
+    fn say(&mut self, reply: &str) -> io::Result<()> {
+        self.write_all(format!("{reply}\r\n").as_bytes())?;
+        self.flush()
+    }
+}
+
+impl Read for Wire {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(socket) => socket.read(buffer),
+            Self::Tls(stream) => stream.read(buffer),
+        }
+    }
+}
+
+impl Write for Wire {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(socket) => socket.write(buffer),
+            Self::Tls(stream) => stream.write(buffer),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(socket) => socket.flush(),
+            Self::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
 struct Connection {
     shared: Arc<Shared>,
     user: String,
@@ -113,6 +207,8 @@ struct Connection {
     dir: PathBuf,
     passive: Option<TcpListener>,
     renaming: Option<PathBuf>,
+    /// The client asked for the data connections to be under TLS as well.
+    protected: bool,
 }
 
 impl Connection {
@@ -123,40 +219,38 @@ impl Connection {
             dir: PathBuf::from("/"),
             passive: None,
             renaming: None,
+            protected: false,
         }
     }
 
-    fn serve(mut self, mut control: TcpStream) -> io::Result<()> {
+    fn serve(mut self, socket: TcpStream) -> io::Result<()> {
         self.shared
             .controls
             .lock()
             .unwrap()
-            .push(control.try_clone()?);
-        let mut commands = BufReader::new(control.try_clone()?);
-        say(&mut control, "220 A server for the tests")?;
-        loop {
-            let mut line = String::new();
-            if commands.read_line(&mut line)? == 0 {
-                return Ok(());
-            }
-            let line = line.trim_end_matches(['\r', '\n']);
-            let (command, argument) = line.split_once(' ').unwrap_or((line, ""));
+            .push(socket.try_clone()?);
+        let mut control = Wire::Plain(socket.try_clone()?);
+        control.say("220 A server for the tests")?;
+        while let Some(line) = control.line()? {
+            let (command, argument) = line.split_once(' ').unwrap_or((&line, ""));
             let command = command.to_ascii_uppercase();
-            if command == "QUIT" {
-                return say(&mut control, "221 Bye");
+            match (command.as_str(), &self.shared.tls) {
+                ("QUIT", _) => return control.say("221 Bye"),
+                ("AUTH", Some(config)) => {
+                    control.say("234 Go on")?;
+                    control = Wire::secured(socket.try_clone()?, config)?;
+                }
+                _ => {
+                    let answer = self.answer(&command, argument, &mut control)?;
+                    control.say(&answer)?;
+                }
             }
-            let answer = self.answer(&command, argument, &mut control)?;
-            say(&mut control, &answer)?;
         }
+        Ok(())
     }
 
     /// Does what the command asks and gives the line that ends its reply.
-    fn answer(
-        &mut self,
-        command: &str,
-        argument: &str,
-        control: &mut TcpStream,
-    ) -> io::Result<String> {
+    fn answer(&mut self, command: &str, argument: &str, control: &mut Wire) -> io::Result<String> {
         let done = |done: io::Result<()>, fine: &str| match done {
             Ok(()) => fine.to_owned(),
             Err(err) => format!("550 {err}"),
@@ -172,6 +266,11 @@ impl Connection {
             }
             "PASS" => "530 Login incorrect".to_owned(),
             "AUTH" => "502 Encryption is not on offer".to_owned(),
+            "PBSZ" => "200 Fine".to_owned(),
+            "PROT" => {
+                self.protected = argument == "P";
+                "200 Fine".to_owned()
+            }
             "SYST" => "215 UNIX Type: L8".to_owned(),
             "FEAT" if self.shared.mlsd => {
                 "211-Features:\r\n MLST type*;size*;modify*;\r\n UTF8\r\n211 End".to_owned()
@@ -214,8 +313,13 @@ impl Connection {
             },
             "STOR" => match File::create(self.on_disk(&self.seen(argument))) {
                 Ok(mut file) => {
-                    say(control, "150 Send it")?;
-                    io::copy(&mut self.data()?, &mut file)?;
+                    control.say("150 Send it")?;
+                    let mut data = self.data()?;
+                    let mut piece = [0u8; 16 * 1024];
+                    // A client that closes without the message of TLS has ended all the same.
+                    while let Ok(count @ 1..) = data.read(&mut piece) {
+                        file.write_all(&piece[..count])?;
+                    }
                     "226 Stored".to_owned()
                 }
                 Err(err) => format!("550 {err}"),
@@ -264,17 +368,23 @@ impl Connection {
     }
 
     /// The connection the client made for the data of the command.
-    fn data(&mut self) -> io::Result<TcpStream> {
+    fn data(&mut self) -> io::Result<Wire> {
         let listener = self
             .passive
             .take()
             .ok_or_else(|| io::Error::other("no PASV before the transfer"))?;
-        Ok(listener.accept()?.0)
+        let socket = listener.accept()?.0;
+        match &self.shared.tls {
+            Some(config) if self.protected => Wire::secured(socket, config),
+            _ => Ok(Wire::Plain(socket)),
+        }
     }
 
-    fn send(&mut self, control: &mut TcpStream, content: &[u8]) -> io::Result<String> {
-        say(control, "150 Here it comes")?;
-        self.data()?.write_all(content)?;
+    fn send(&mut self, control: &mut Wire, content: &[u8]) -> io::Result<String> {
+        control.say("150 Here it comes")?;
+        let mut data = self.data()?;
+        data.write_all(content)?;
+        data.end()?;
         Ok("226 Sent".to_owned())
     }
 
@@ -296,10 +406,6 @@ impl Connection {
         }
         Ok(listing)
     }
-}
-
-fn say(control: &mut TcpStream, reply: &str) -> io::Result<()> {
-    control.write_all(format!("{reply}\r\n").as_bytes())
 }
 
 /// `-rw-r--r-- 1 owner group 1234 Nov 05  2018 name`
