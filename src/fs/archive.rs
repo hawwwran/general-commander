@@ -2,6 +2,11 @@
 //! around it. The archive is a file on the local disk. What it holds is read once into a
 //! tree of members, and read again when the file is another than it was.
 //!
+//! What is done to an archive is done to the tree of members first: a file that comes
+//! in waits in the scratch directory. The archive file is then written anew beside the
+//! old one and put in its place, once for all a copy or a delete did, so the archive on
+//! the disk is whole at every moment. See [`Backend::hold`].
+//!
 //! Nothing in an archive is trusted. A member's path is taken apart into plain names, so
 //! one with `..` in it cannot name a place outside the archive, and a member below
 //! something that is not a folder is left out: nothing is ever written through a link
@@ -110,20 +115,56 @@ enum Origin {
     /// a tar where its content begins once the tar is unpacked. Without that place
     /// the content is found by reading the tar from its start.
     Stored { ordinal: usize, at: Option<u64> },
-    /// A folder the archive has no member for: paths of others go through it.
+    /// A folder the archive has no member for: paths of others go through it, or it
+    /// was made since.
     Bare,
+    /// A file that came in since the archive was read: its content waits in this
+    /// file of the scratch directory.
+    Waiting(PathBuf),
+}
+
+impl Member {
+    fn dir() -> Self {
+        Self {
+            kind: Kind::Dir,
+            size: 0,
+            modified: None,
+            mode: None,
+            origin: Origin::Bare,
+        }
+    }
+
+    /// Removes what the member keeps outside the archive.
+    fn forget(self) {
+        if let Origin::Waiting(spool) = self.origin {
+            scratch::discard(&spool);
+        }
+    }
 }
 
 /// The members by their paths from the root of the archive. A path sorts before all
 /// below it and those sort together, so a folder's content is one run of the map.
+///
+/// The flag says that the archive holds something that is not among them: a member
+/// that was left out. Writing the archive anew from them would lose it.
 #[derive(Debug, Default)]
-struct Members(BTreeMap<PathBuf, Member>);
+struct Members(BTreeMap<PathBuf, Member>, bool);
 
 impl Members {
     /// Takes the member in, with the folders its path goes through. False where the
     /// path goes through something that is not a folder, or the member would take
     /// the place of a folder or a folder that of a file: such a member is left out.
     fn put(&mut self, path: PathBuf, member: Member) -> bool {
+        let put = self.place(path, member);
+        self.1 |= !put;
+        put
+    }
+
+    fn leave_out(&mut self) {
+        self.1 = true;
+    }
+
+    fn place(&mut self, path: PathBuf, member: Member) -> bool {
         for above in path.ancestors().skip(1) {
             if above.as_os_str().is_empty() {
                 break;
@@ -144,15 +185,12 @@ impl Members {
             if above.as_os_str().is_empty() {
                 break;
             }
-            self.0.entry(above.to_owned()).or_insert(Member {
-                kind: Kind::Dir,
-                size: 0,
-                modified: None,
-                mode: None,
-                origin: Origin::Bare,
-            });
+            self.0.entry(above.to_owned()).or_insert_with(Member::dir);
         }
-        self.0.insert(path, member);
+        // Of two members of one name the later one counts, and the earlier is lost.
+        if let Some(before) = self.0.insert(path, member) {
+            self.1 |= before.kind != Kind::Dir;
+        }
         true
     }
 
@@ -165,6 +203,56 @@ impl Members {
             || self
                 .get(path)
                 .is_some_and(|member| member.kind == Kind::Dir)
+    }
+
+    fn all(&self) -> impl Iterator<Item = (&Path, &Member)> {
+        self.0.iter().map(|(path, member)| (path.as_path(), member))
+    }
+
+    /// Whether a member can be put at `path`: its folder is there, and no folder is
+    /// in its place.
+    fn has_room(&self, path: &Path) -> io::Result<()> {
+        let above = path.parent().unwrap_or(Path::new(""));
+        if !self.is_dir(above) {
+            return Err(missing(above));
+        }
+        if self.is_dir(path) {
+            return Err(io::Error::other(format!("{} is a folder", path.display())));
+        }
+        Ok(())
+    }
+
+    /// Moves the member and all below it to another path.
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        if !self.0.contains_key(from) {
+            return Err(missing(from));
+        }
+        if self.0.contains_key(to) || to.starts_with(from) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} is in the way", to.display()),
+            ));
+        }
+        let above = to.parent().unwrap_or(Path::new(""));
+        if !self.is_dir(above) {
+            return Err(missing(above));
+        }
+        let moved: Vec<PathBuf> = std::iter::once(from)
+            .chain(self.below(from).map(|(path, _)| path))
+            .map(Path::to_owned)
+            .collect();
+        for path in moved {
+            let below = path.strip_prefix(from).unwrap_or(Path::new(""));
+            let new = if below.as_os_str().is_empty() {
+                to.to_owned()
+            } else {
+                to.join(below)
+            };
+            if let Some(member) = self.0.remove(&path) {
+                self.0.insert(new, member);
+            }
+        }
+        Ok(())
     }
 
     /// All that is below `dir`, however deep.
@@ -235,6 +323,10 @@ struct Loaded {
     /// The tar without its compression, in the scratch directory: made when the
     /// first member is read, as a compressed tar can only be read from its start.
     unpacked: Option<PathBuf>,
+    /// The members are no longer those of the file: it is to be written anew.
+    changed: bool,
+    /// Why the archive cannot be written anew, where it cannot.
+    fixed: Option<&'static str>,
 }
 
 impl Drop for Loaded {
@@ -242,7 +334,17 @@ impl Drop for Loaded {
         if let Some(unpacked) = &self.unpacked {
             scratch::discard(unpacked);
         }
+        for member in std::mem::take(&mut self.members.0).into_values() {
+            member.forget();
+        }
     }
+}
+
+#[derive(Debug, Default)]
+struct State {
+    loaded: Option<Loaded>,
+    /// How many are at work that asked for the changes to be held back.
+    holds: u32,
 }
 
 /// Where a member's content is read from, found while the archive is held and read
@@ -254,6 +356,8 @@ enum Source {
     Tar(File, Packing, usize),
 }
 
+const A_COPY: &str = "This is a copy of the archive to look into: it cannot be changed";
+
 #[derive(Debug)]
 pub struct Archive {
     file: PathBuf,
@@ -263,7 +367,7 @@ pub struct Archive {
     /// The file is a copy in the scratch directory of an archive that is somewhere
     /// else, and goes with the last use of it.
     copy: bool,
-    loaded: Mutex<Option<Loaded>>,
+    state: Mutex<State>,
 }
 
 impl Archive {
@@ -287,34 +391,102 @@ impl Archive {
                 outside: outside.clone(),
                 name: name.to_owned(),
                 copy,
-                loaded: Mutex::new(None),
+                state: Mutex::default(),
             }),
             dir: PathBuf::from("/"),
         }
     }
 
-    /// Does `work` on what the archive holds, read anew where the file changed.
-    fn with<T>(&self, work: impl FnOnce(&mut Loaded) -> io::Result<T>) -> io::Result<T> {
-        let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+    /// What the archive holds, read anew where the file changed. Members that wait
+    /// to be written are kept as they are: writing them says that the file changed.
+    fn fresh<'a>(&self, state: &'a mut State) -> io::Result<&'a mut Loaded> {
         let stamp = Stamp::of(&fs::metadata(&self.file)?);
-        if loaded.as_ref().is_none_or(|loaded| loaded.stamp != stamp) {
-            *loaded = None;
+        let stale = |loaded: &Loaded| !loaded.changed && loaded.stamp != stamp;
+        if state.loaded.as_ref().is_none_or(stale) {
+            state.loaded = None;
             let format = Format::of(&self.file)?;
             let members = match format {
                 Format::Zip => zipped::index(&self.file)?,
                 Format::Tar(packing) => tarred::index(&self.file, packing)?,
             };
-            *loaded = Some(Loaded {
+            let in_pieces = |(_, member): (&Path, &Member)| {
+                matches!(member.origin, Origin::Stored { at: None, .. })
+            };
+            let fixed = match format {
+                Format::Tar(Packing::Zstd) => Some("A tar with zstd around it can only be read"),
+                Format::Tar(_) if members.all().any(in_pieces) => {
+                    Some("A tar with sparse files in it can only be read")
+                }
+                _ if members.1 => {
+                    Some("The archive holds members that are not shown, and can only be read")
+                }
+                _ => None,
+            };
+            state.loaded = Some(Loaded {
                 stamp,
                 format,
                 members,
                 unpacked: None,
+                changed: false,
+                fixed,
             });
         }
-        match loaded.as_mut() {
-            Some(loaded) => work(loaded),
-            None => Err(io::Error::other("The archive was not read")),
+        (state.loaded.as_mut()).ok_or_else(|| io::Error::other("The archive was not read"))
+    }
+
+    /// Does `work` on what the archive holds.
+    fn with<T>(&self, work: impl FnOnce(&mut Loaded) -> io::Result<T>) -> io::Result<T> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        work(self.fresh(&mut state)?)
+    }
+
+    /// Why nothing can be changed in the archive, where nothing can.
+    fn writable(&self, loaded: &Loaded) -> io::Result<()> {
+        match loaded.fixed.or(self.copy.then_some(A_COPY)) {
+            Some(why) => Err(io::Error::new(io::ErrorKind::Unsupported, why)),
+            None => Ok(()),
         }
+    }
+
+    /// Changes the members, and writes the archive anew unless that is held back.
+    fn change(&self, work: impl FnOnce(&mut Members) -> io::Result<()>) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let loaded = self.fresh(&mut state)?;
+        self.writable(loaded)?;
+        work(&mut loaded.members)?;
+        loaded.changed = true;
+        if state.holds == 0 {
+            self.commit(&mut state)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Writes the archive anew with the members as they are now. Whether that works
+    /// or not, what waited is let go and the file is read again at the next use: a
+    /// pane must not show what the disk does not have.
+    fn commit(&self, state: &mut State) -> io::Result<()> {
+        let Some(loaded) = state.loaded.take_if(|loaded| loaded.changed) else {
+            return Ok(());
+        };
+        let original = self.opened(&loaded)?;
+        let permissions = original.metadata()?.permissions();
+        let mut name = OsString::from(".");
+        name.push(self.file.file_name().unwrap_or_default());
+        name.push(format!(".{}.part", std::process::id()));
+        let part = self.file.with_file_name(name);
+        let _ = fs::remove_file(&part);
+        let written = (File::options().write(true).create_new(true).open(&part))
+            .and_then(|new| match loaded.format {
+                Format::Zip => zipped::write(original, new, &loaded.members),
+                Format::Tar(packing) => tarred::write(original, packing, new, &loaded.members),
+            })
+            .and_then(|()| fs::set_permissions(&part, permissions))
+            .and_then(|()| fs::rename(&part, &self.file));
+        if written.is_err() {
+            let _ = fs::remove_file(&part);
+        }
+        written
     }
 
     /// The archive file, opened, and known to be the one the members were read from:
@@ -331,6 +503,9 @@ impl Archive {
         let member = loaded.members.get(path).ok_or_else(|| missing(path))?;
         let (ordinal, at) = match (&member.kind, &member.origin) {
             (Kind::File, Origin::Stored { ordinal, at }) => (*ordinal, *at),
+            (Kind::File, Origin::Waiting(spool)) => {
+                return Ok(Source::Span(File::open(spool)?, 0, member.size));
+            }
             (Kind::Link(_), _) => {
                 return Err(io::Error::other(format!(
                     "{} is a link, and has no content of its own",
@@ -370,10 +545,6 @@ fn missing(path: &Path) -> io::Error {
         io::ErrorKind::NotFound,
         format!("{} is not in the archive", path.display()),
     )
-}
-
-fn fixed() -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, "An archive can only be read")
 }
 
 impl Backend for Archive {
@@ -424,8 +595,45 @@ impl Backend for Archive {
         }
     }
 
-    fn write(&self, _path: &Path, _source: &mut dyn Read, _progress: Progress) -> io::Result<()> {
-        Err(fixed())
+    fn write(&self, path: &Path, source: &mut dyn Read, progress: Progress) -> io::Result<()> {
+        let path = inside(path)?;
+        self.with(|loaded| {
+            self.writable(loaded)?;
+            loaded.members.has_room(&path)
+        })?;
+        // The content waits outside the archive, read while the archive is not held.
+        let spool = scratch::file(path.file_name().unwrap_or_default())?;
+        let spooled = File::create(&spool).and_then(|mut file| {
+            pump(source, &mut file, progress)?;
+            Ok(file.metadata()?.len())
+        });
+        let taken = spooled.and_then(|size| {
+            let mut member = Some(Member {
+                kind: Kind::File,
+                size,
+                modified: Some(SystemTime::now()),
+                mode: None,
+                origin: Origin::Waiting(spool.clone()),
+            });
+            let taken = self.change(|members| {
+                members.has_room(&path)?;
+                if let Some(member) = member.take()
+                    && let Some(before) = members.0.insert(path.clone(), member)
+                {
+                    before.forget();
+                }
+                Ok(())
+            });
+            // A member that did not get in still has its file.
+            if let Some(member) = member {
+                member.forget();
+            }
+            taken
+        });
+        if taken.is_err() {
+            scratch::discard(&spool);
+        }
+        taken
     }
 
     fn has_file(&self, path: &Path) -> io::Result<bool> {
@@ -436,24 +644,98 @@ impl Backend for Archive {
         })
     }
 
-    fn make_dir(&self, _path: &Path) -> io::Result<()> {
-        Err(fixed())
+    fn make_dir(&self, path: &Path) -> io::Result<()> {
+        let path = inside(path)?;
+        self.change(|members| {
+            members.has_room(&path)?;
+            if members.get(&path).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is in the way", path.display()),
+                ));
+            }
+            members.0.insert(path, Member::dir());
+            Ok(())
+        })
     }
 
     fn set_mode(&self, _path: &Path, _mode: u32) -> io::Result<()> {
-        Err(fixed())
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Permissions are not changed inside an archive",
+        ))
     }
 
-    fn remove_file(&self, _path: &Path) -> io::Result<()> {
-        Err(fixed())
+    fn set_attributes(
+        &self,
+        path: &Path,
+        modified: Option<SystemTime>,
+        mode: Option<u32>,
+    ) -> io::Result<()> {
+        let path = inside(path)?;
+        self.with(|loaded| {
+            if let Some(member) = loaded.members.0.get_mut(&path)
+                && matches!(member.origin, Origin::Waiting(_))
+            {
+                member.modified = modified.or(member.modified);
+                member.mode = mode.map(|mode| mode & 0o777);
+            }
+            Ok(())
+        })
     }
 
-    fn remove_dir(&self, _path: &Path) -> io::Result<()> {
-        Err(fixed())
+    fn keeps_attributes(&self) -> bool {
+        true
     }
 
-    fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
-        Err(fixed())
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        let path = inside(path)?;
+        self.change(|members| {
+            if members.is_dir(&path) {
+                return Err(io::Error::other(format!("{} is a folder", path.display())));
+            }
+            members
+                .0
+                .remove(&path)
+                .ok_or_else(|| missing(&path))?
+                .forget();
+            Ok(())
+        })
+    }
+
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        let path = inside(path)?;
+        self.change(|members| {
+            if !members.is_dir(&path) || path.as_os_str().is_empty() {
+                return Err(missing(&path));
+            }
+            if members.below(&path).next().is_some() {
+                return Err(io::Error::other(format!("{} is not empty", path.display())));
+            }
+            members.0.remove(&path);
+            Ok(())
+        })
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let (from, to) = (inside(from)?, inside(to)?);
+        self.change(|members| members.rename(&from, &to))
+    }
+
+    fn hold(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.holds += 1;
+        true
+    }
+
+    fn settle(&self) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.holds = state.holds.saturating_sub(1);
+        if state.holds == 0 {
+            self.commit(&mut state)
+        } else {
+            Ok(())
+        }
     }
 
     fn outside(&self) -> Option<(Location, OsString)> {
@@ -759,6 +1041,229 @@ pub mod tests {
         assert_eq!(root.title(), "/somewhere/a.tar/");
         drop(root);
         assert!(!held.exists());
+    }
+
+    fn put(location: &Location, name: &str, content: &str) -> io::Result<()> {
+        let path = location.dir.join(name);
+        (location.backend).write(&path, &mut content.as_bytes(), &mut |_| Ok(()))
+    }
+
+    /// What the file on the disk holds now, read by an archive of its own.
+    fn reopened(dir: &TestDir, name: &str) -> Location {
+        opened(dir, name)
+    }
+
+    #[test]
+    fn a_zip_takes_files_and_folders_and_keeps_the_rest_as_it_was() {
+        let dir = TestDir::new();
+        let file = dir.path().join("a.zip");
+        zip(
+            &file,
+            &[
+                ("mimetype", "first"),
+                ("docs/old.txt", "old"),
+                ("gone.txt", "x"),
+            ],
+        );
+        let root = opened(&dir, "a.zip");
+        let backend = &root.backend;
+
+        put(&root, "new.txt", "new").unwrap();
+        backend.make_dir(Path::new("/made")).unwrap();
+        put(&root.child(OsStr::new("made")), "in.txt", "inside").unwrap();
+        put(&root.child(OsStr::new("docs")), "old.txt", "newer").unwrap();
+        backend.remove_file(Path::new("/gone.txt")).unwrap();
+        backend
+            .rename(Path::new("/docs"), Path::new("/papers"))
+            .unwrap();
+        assert_eq!(names(&root), ["made/", "mimetype", "new.txt", "papers/"]);
+
+        let again = reopened(&dir, "a.zip");
+        assert_eq!(names(&again), ["made/", "mimetype", "new.txt", "papers/"]);
+        assert_eq!(content(&again, "new.txt").unwrap(), "new");
+        assert_eq!(content(&again, "mimetype").unwrap(), "first");
+        let papers = again.child(OsStr::new("papers"));
+        assert_eq!(content(&papers, "old.txt").unwrap(), "newer");
+        assert_eq!(
+            content(&again.child(OsStr::new("made")), "in.txt").unwrap(),
+            "inside"
+        );
+        // The member that was first is first still.
+        let read = zip::ZipArchive::new(File::open(&file).unwrap()).unwrap();
+        assert_eq!(read.name_for_index(0).unwrap().unwrap(), "mimetype");
+        // Nothing is left beside the archive.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        assert!(backend.make_dir(Path::new("/made")).is_err());
+        assert!(backend.remove_dir(Path::new("/papers")).is_err());
+        assert!(put(&root, "made", "over a folder").is_err());
+        assert!(put(&root.child(OsStr::new("nowhere")), "x", "x").is_err());
+        backend.remove_file(Path::new("/made/in.txt")).unwrap();
+        backend.remove_dir(Path::new("/made")).unwrap();
+        assert_eq!(
+            names(&reopened(&dir, "a.zip")),
+            ["mimetype", "new.txt", "papers/"]
+        );
+    }
+
+    #[test]
+    fn a_tar_is_written_anew_compressed_as_it_was() {
+        let plain = tar(&[
+            ("./", ""),
+            ("src/", ""),
+            ("src/main.rs", "fn main() {}"),
+            ("old", "old"),
+        ]);
+        for packing in [Packing::None, Packing::Gzip, Packing::Bzip2, Packing::Xz] {
+            let dir = TestDir::new();
+            let file = dir.path().join("a.tar");
+            fs::write(&file, packed(packing, &plain)).unwrap();
+            let root = opened(&dir, "a.tar");
+
+            put(&root, "added.txt", "added").unwrap();
+            root.backend.remove_file(Path::new("/old")).unwrap();
+            root.backend
+                .rename(Path::new("/src"), Path::new("/source"))
+                .unwrap();
+            root.backend.make_dir(Path::new("/empty")).unwrap();
+
+            assert_eq!(Format::of(&file).unwrap(), Format::Tar(packing));
+            let again = reopened(&dir, "a.tar");
+            assert_eq!(
+                names(&again),
+                ["added.txt", "empty/", "source/"],
+                "{packing:?}"
+            );
+            assert_eq!(content(&again, "added.txt").unwrap(), "added");
+            let source = again.child(OsStr::new("source"));
+            assert_eq!(content(&source, "main.rs").unwrap(), "fn main() {}");
+            let main = &again.backend.list(&source.dir).unwrap()[0];
+            let written = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            assert_eq!(main.modified, Some(written));
+        }
+    }
+
+    #[test]
+    #[ignore = "runs unzip and tar of this machine"]
+    fn the_tools_of_the_system_read_what_was_written() {
+        let passes = |program: &str, arguments: &[&str], file: &Path| {
+            let ran = std::process::Command::new(program)
+                .args(arguments)
+                .arg(file)
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "{program}: {ran:?}");
+            String::from_utf8_lossy(&ran.stdout).into_owned()
+        };
+        let dir = TestDir::new();
+        let file = dir.path().join("a.zip");
+        zip(&file, &[("kept/old.txt", "old")]);
+        let root = opened(&dir, "a.zip");
+        put(&root, "new.txt", &"new ".repeat(5000)).unwrap();
+        root.backend.make_dir(Path::new("/made")).unwrap();
+        (root.backend)
+            .rename(Path::new("/kept"), Path::new("/moved"))
+            .unwrap();
+        let listed = passes("unzip", &["-t"], &file);
+        assert!(listed.contains("moved/old.txt") && listed.contains("new.txt"));
+
+        let plain = tar(&[
+            ("kept/", ""),
+            ("kept/old.txt", "old"),
+            ("to", "->kept/old.txt"),
+        ]);
+        for (packing, flag) in [
+            (Packing::None, "-tvf"),
+            (Packing::Gzip, "-tvzf"),
+            (Packing::Bzip2, "-tvjf"),
+            (Packing::Xz, "-tvJf"),
+        ] {
+            let file = dir.path().join("a.tar");
+            fs::write(&file, packed(packing, &plain)).unwrap();
+            let root = opened(&dir, "a.tar");
+            put(&root, "new.txt", &"new ".repeat(5000)).unwrap();
+            root.backend.make_dir(Path::new("/made")).unwrap();
+            (root.backend)
+                .rename(Path::new("/kept"), Path::new("/moved"))
+                .unwrap();
+            let listed = passes("tar", &[flag], &file);
+            for line in ["moved/old.txt", "new.txt", "made/", "to -> kept/old.txt"] {
+                assert!(listed.contains(line), "{packing:?}: {line} in {listed}");
+            }
+        }
+    }
+
+    #[test]
+    fn changes_held_back_are_written_at_once_when_they_settle() {
+        let dir = TestDir::new();
+        let file = dir.path().join("a.zip");
+        zip(&file, &[("one", "1")]);
+        let before = fs::read(&file).unwrap();
+        let root = opened(&dir, "a.zip");
+
+        root.backend.hold();
+        put(&root, "two", "2").unwrap();
+        put(&root, "two", "2, again").unwrap();
+        let earlier = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        (root.backend)
+            .set_attributes(Path::new("/two"), Some(earlier), Some(0o4755))
+            .unwrap();
+        root.backend.remove_file(Path::new("/one")).unwrap();
+        // The listing has the changes, the file on the disk does not yet.
+        assert_eq!(names(&root), ["two"]);
+        assert_eq!(content(&root, "two").unwrap(), "2, again");
+        assert_eq!(fs::read(&file).unwrap(), before);
+
+        root.backend.settle().unwrap();
+        let again = reopened(&dir, "a.zip");
+        assert_eq!(names(&again), ["two"]);
+        let two = &again.backend.list(&again.dir).unwrap()[0];
+        assert_eq!(two.mode, Some(0o755));
+        // A zip keeps the time to two seconds.
+        assert_eq!(two.modified, Some(earlier));
+    }
+
+    #[test]
+    fn an_archive_changed_by_another_program_is_not_written_over() {
+        let dir = TestDir::new();
+        let file = dir.path().join("a.zip");
+        zip(&file, &[("one", "1")]);
+        let root = opened(&dir, "a.zip");
+        root.backend.hold();
+        put(&root, "mine", "mine").unwrap();
+        zip(&file, &[("theirs", "theirs"), ("more", "more")]);
+        assert!(root.backend.settle().is_err());
+        assert_eq!(names(&root), ["more", "theirs"]);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn what_cannot_be_written_anew_says_so_and_stays_as_it_is() {
+        let dir = TestDir::new();
+        let plain = tar(&[("file", "x")]);
+        fs::write(dir.path().join("a.tar.zst"), packed(Packing::Zstd, &plain)).unwrap();
+        let root = opened(&dir, "a.tar.zst");
+        let err = put(&root, "new", "new").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "A tar with zstd around it can only be read"
+        );
+        assert!(root.backend.remove_file(Path::new("/file")).is_err());
+        assert_eq!(names(&root), ["file"]);
+
+        // Writing this one anew would lose the member that is not shown.
+        let plain = tar(&[("../escaped", "out"), ("fine", "in")]);
+        fs::write(dir.path().join("a.tar"), &plain).unwrap();
+        let root = opened(&dir, "a.tar");
+        assert!(root.backend.remove_file(Path::new("/fine")).is_err());
+        assert_eq!(fs::read(dir.path().join("a.tar")).unwrap(), plain);
+
+        let held = scratch::file(OsStr::new("a.zip")).unwrap();
+        zip(&held, &[("file", "x")]);
+        let outside = Location::local(PathBuf::from("/somewhere"));
+        let copy = Archive::of_copy(&outside, OsStr::new("a.zip"), held);
+        assert_eq!(put(&copy, "new", "new").unwrap_err().to_string(), A_COPY);
+        assert!(copy.backend.make_dir(Path::new("/made")).is_err());
     }
 
     #[test]

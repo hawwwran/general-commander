@@ -114,6 +114,19 @@ and their short forms). The row `..` at its top leads back out. What is in it is
 with F3 and copied out with F5 like any other file. Ctrl+PgDn goes into a file as an
 archive whatever it is called; what the file is, its content tells.
 
+Files are copied and moved into an archive with F5 and F6, and F7, F8, Shift+F6 and
+Shift+F4 work in it as in a folder. The archive is then written anew beside the old one
+and put in its place, once for all a copy or a delete did, so the archive on the disk is
+whole at every moment. What it already held goes over as it is, without being
+compressed again; a tar stays compressed the way it was. A file that comes in waits in
+the app's cache until then, so a copy into an archive needs that much room twice. Times
+and permission bits go in with the files and come out with them, without the bits above
+the nine. Some archives can only be read: a tar with zstd around it, a tar with sparse
+files in it, a copy of an archive, and an archive with members the app does not show
+(devices, members with `..` in their paths, two members of one name), as writing it
+anew would lose them. An archive that another program changed while
+the app held changes for it is left as that program wrote it, and the app says so.
+
 An archive on a server, or one inside another archive, is looked into as a copy of it.
 
 Nothing in an archive is trusted. A member whose path has `..` in it is left out, so

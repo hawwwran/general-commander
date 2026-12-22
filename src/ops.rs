@@ -5,11 +5,12 @@
 //! A job stops at the first thing that fails and says what it was. What it did until then
 //! stays done.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -210,6 +211,16 @@ impl Job {
 impl Transfer {
     /// Why the transfer makes no sense, before anything is asked or touched.
     pub fn refusal(&self) -> Option<&'static str> {
+        // The archive's file must not be taken away from under what goes into it.
+        if let Some((holder, name)) = self.to.backend.outside()
+            && self.from.same_tree(&holder)
+        {
+            let (from, archive) = (real(&self.from), real(&holder).join(name));
+            let holds = |entry: &Entry| archive.starts_with(from.join(&entry.name));
+            if self.entries.iter().any(holds) {
+                return Some("An archive cannot go into itself");
+            }
+        }
         if !self.from.same_tree(&self.to) {
             return None;
         }
@@ -368,15 +379,42 @@ fn size(from: &dyn Backend, dir: &Path, entries: &[Entry], tracker: &Tracker) ->
 
 /// Blocks until the job is through.
 pub fn run(job: &Job, tracker: &Tracker) -> io::Result<()> {
-    match job {
+    let (from, to) = match job {
+        Job::Copy(transfer) | Job::Move(transfer) => (&transfer.from, Some(&transfer.to)),
+        Job::Delete { from, .. } => (from, None),
+    };
+    // An archive is written anew once for all the job does, and also for what a
+    // job that failed or was stopped did until then.
+    from.backend.hold();
+    let held = to.is_some_and(|to| to.backend.hold());
+    let mut moved = Vec::new();
+    let done = match job {
         Job::Copy(transfer) => Mover::new(transfer, tracker, false).all(transfer),
-        Job::Move(transfer) => Mover::new(transfer, tracker, true).all(transfer),
+        Job::Move(transfer) => {
+            let mut mover = Mover::new(transfer, tracker, true);
+            mover.moved = held.then(RefCell::default);
+            let done = mover.all(transfer);
+            moved = mover.moved.take().unwrap_or_default().into_inner();
+            done
+        }
         Job::Delete {
             from,
             entries,
             trash,
         } => delete(from, entries, *trash, tracker),
-    }
+    };
+    let to_settled = to.map_or(Ok(()), |to| to.backend.settle());
+    // What a move took to a target that held it back leaves its source only now,
+    // when the target has it for good.
+    let removed = match &to_settled {
+        Ok(()) => moved.iter().try_for_each(|(source, is_dir)| match is_dir {
+            true => from.backend.remove_dir(source),
+            false => from.backend.remove_file(source),
+        }),
+        Err(_) => Ok(()),
+    };
+    let from_settled = from.backend.settle();
+    done.and(to_settled).and(removed).and(from_settled)
 }
 
 struct Mover<'a> {
@@ -388,6 +426,10 @@ struct Mover<'a> {
     existing: Cell<Existing>,
     /// The source is removed once it is at the target.
     moving: bool,
+    /// What is at a target that holds its changes back, to remove at the source
+    /// when they are kept: paths, and whether each is a directory. None where the
+    /// source is removed as soon as its copy is made.
+    moved: Option<RefCell<Vec<(PathBuf, bool)>>>,
     tracker: &'a Tracker,
 }
 
@@ -400,7 +442,20 @@ impl<'a> Mover<'a> {
             resume: transfer.resume,
             existing: Cell::new(transfer.existing),
             moving,
+            moved: None,
             tracker,
+        }
+    }
+
+    /// Removes what was moved from its source, now or when the target keeps it.
+    fn leave(&self, source: &Path, is_dir: bool) -> io::Result<()> {
+        match (&self.moved, is_dir) {
+            (Some(moved), _) => {
+                moved.borrow_mut().push((source.to_owned(), is_dir));
+                Ok(())
+            }
+            (None, true) => self.from.remove_dir(source),
+            (None, false) => self.from.remove_file(source),
         }
     }
 
@@ -533,7 +588,7 @@ impl<'a> Mover<'a> {
         let children = self.from.list(source)?;
         let all = self.entries(source, &children, target)?;
         if all && self.moving {
-            self.from.remove_dir(source)?;
+            self.leave(source, true)?;
         }
         Ok(all)
     }
@@ -572,8 +627,15 @@ impl<'a> Mover<'a> {
             fs::remove_file(local_target)?;
         }
         self.content(source, target, fresh)?;
+        match self.to.local_path(target) {
+            Some(local_target) if self.from.keeps_attributes() => {
+                dress(&local_target, entry.modified, entry.mode);
+            }
+            Some(_) => {}
+            None => self.to.set_attributes(target, entry.modified, entry.mode)?,
+        }
         if self.moving {
-            self.from.remove_file(source)?;
+            self.leave(source, false)?;
         }
         self.tracker.count();
         Ok(true)
@@ -636,7 +698,7 @@ impl<'a> Mover<'a> {
         };
         std::os::unix::fs::symlink(points_to, &local_target)?;
         if self.moving {
-            self.from.remove_file(source)?;
+            self.leave(source, false)?;
         }
         self.tracker.count();
         Ok(true)
@@ -738,6 +800,18 @@ fn same_file(a: &Path, b: &Path) -> bool {
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
+    }
+}
+
+/// Gives a file that came out of an archive the time and the permission bits it had
+/// there, without the bits above the nine: what an archive says must not make a
+/// program that runs as someone else.
+fn dress(target: &Path, modified: Option<SystemTime>, mode: Option<u32>) {
+    if let (Some(modified), Ok(file)) = (modified, File::options().write(true).open(target)) {
+        let _ = file.set_modified(modified);
+    }
+    if let Some(mode) = mode {
+        let _ = fs::set_permissions(target, fs::Permissions::from_mode(mode & 0o777));
     }
 }
 
@@ -960,6 +1034,97 @@ mod tests {
         assert_eq!(text(server.root().join("sub/b.txt")), "beta");
         assert!(!server.root().join("sub/to-a").exists());
         assert_eq!(tracker.state().skipped, 1);
+    }
+
+    #[test]
+    fn a_tree_goes_into_an_archive_and_out_with_its_times_and_permissions() {
+        let (from, back) = (TestDir::new(), TestDir::new());
+        let work = from.path().join("work");
+        tree(&work);
+        let run_me = work.join("sub/run.sh");
+        fs::write(&run_me, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&run_me, fs::Permissions::from_mode(0o750)).unwrap();
+        let written = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        (File::options().write(true).open(&run_me).unwrap())
+            .set_modified(written)
+            .unwrap();
+        let file = from.path().join("a.zip");
+        crate::fs::archive::tests::zip(&file, &[("was/there", "there")]);
+        let inside = Archive::at(&local(from.path()), "a.zip".as_ref()).unwrap();
+
+        let tracker = Tracker::default();
+        let mut into = transfer(local(from.path()), inside.clone(), Existing::Skip);
+        into.entries.retain(|entry| entry.name == "work");
+        run(&Job::Copy(into), &tracker).unwrap();
+        assert_eq!(tracker.state().done, 4);
+
+        // Read by an archive of its own: what is on the disk.
+        let inside = Archive::at(&local(from.path()), "a.zip".as_ref()).unwrap();
+        run(
+            &Job::Copy(transfer(inside.clone(), local(back.path()), Existing::Skip)),
+            &Tracker::default(),
+        )
+        .unwrap();
+        assert_eq!(text(back.path().join("was/there")), "there");
+        assert_eq!(text(back.path().join("work/sub/deep/c.txt")), "gamma");
+        let came = fs::metadata(back.path().join("work/sub/run.sh")).unwrap();
+        assert_eq!(came.permissions().mode() & 0o777, 0o750);
+        assert_eq!(came.modified().unwrap(), written);
+
+        let mut gone = inside.clone();
+        gone.dir = "/work".into();
+        let entries = gone.backend.list(&gone.dir).unwrap();
+        let delete = Job::Delete {
+            from: gone,
+            entries,
+            trash: false,
+        };
+        run(&delete, &Tracker::default()).unwrap();
+        let inside = Archive::at(&local(from.path()), "a.zip".as_ref()).unwrap();
+        assert!(inside.backend.list(Path::new("/work")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_is_moved_into_an_archive_leaves_its_folder_when_the_archive_has_it() {
+        let from = TestDir::new();
+        let (work, store) = (from.path().join("work"), from.path().join("store"));
+        tree(&work);
+        fs::create_dir(&store).unwrap();
+        let file = store.join("a.zip");
+        crate::fs::archive::tests::zip(&file, &[("in", "x")]);
+        let inside = Archive::at(&local(&store), "a.zip".as_ref()).unwrap();
+
+        // The archive cannot be written anew: its folder takes no new file.
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o555)).unwrap();
+        let moving = Job::Move(transfer(local(&work), inside.clone(), Existing::Skip));
+        assert!(run(&moving, &Tracker::default()).is_err());
+        assert_eq!(text(work.join("sub/deep/c.txt")), "gamma");
+        assert_eq!(text(work.join("a.txt")), "alpha");
+
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+        let moving = Job::Move(transfer(local(&work), inside.clone(), Existing::Skip));
+        run(&moving, &Tracker::default()).unwrap();
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
+        let deep = inside.backend.list(Path::new("/sub/deep")).unwrap();
+        assert_eq!(deep[0].name, "c.txt");
+    }
+
+    #[test]
+    fn an_archive_does_not_go_into_itself() {
+        let from = TestDir::new();
+        fs::create_dir(from.path().join("holder")).unwrap();
+        let file = from.path().join("holder/a.zip");
+        crate::fs::archive::tests::zip(&file, &[("in", "x")]);
+        fs::write(from.path().join("other.txt"), "x").unwrap();
+        let holder = local(&from.path().join("holder"));
+        let inside = Archive::at(&holder, "a.zip".as_ref()).unwrap();
+
+        let itself = transfer(holder, inside.clone(), Existing::Skip);
+        assert_eq!(itself.refusal(), Some("An archive cannot go into itself"));
+        let mut above = transfer(local(from.path()), inside.clone(), Existing::Skip);
+        assert_eq!(above.refusal(), Some("An archive cannot go into itself"));
+        above.entries.retain(|entry| entry.name == "other.txt");
+        assert_eq!(above.refusal(), None);
     }
 
     #[test]

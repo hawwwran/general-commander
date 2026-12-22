@@ -34,7 +34,7 @@ aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc
 # none; blocking, as the FTP client is.
 ssh2 = "=0.9.7"
 # Archives shown as folders. Zip without the methods and the encryption few archives
-# use: what it cannot unpack it still lists. Tar with gzip,
+# use: what it cannot unpack it still lists and carries over as it is. Tar with gzip,
 # bzip2, xz and zstd around it, each a pure Rust codec.
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tar = { version = "=0.4.46", default-features = false }

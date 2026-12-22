@@ -1,14 +1,15 @@
-//! Reading a zip.
+//! Reading a zip, and writing one anew.
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use chrono::TimeZone;
-use zip::ZipArchive;
+use chrono::{Datelike, TimeZone, Timelike};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use super::{Kind, Member, Members, Origin, clean};
 use crate::fs::{Progress, pump};
@@ -38,6 +39,7 @@ pub(super) fn index(file: &Path) -> io::Result<Members> {
     for ordinal in 0..archive.len() {
         let entry = archive.by_index_data(ordinal)?;
         let Some(path) = entry.enclosed_name().as_deref().and_then(clean) else {
+            members.leave_out();
             continue;
         };
         let kind = if entry.is_dir() {
@@ -77,4 +79,68 @@ pub(super) fn link_target(file: File, ordinal: usize) -> io::Result<PathBuf> {
         .take(LONGEST_LINK)
         .read_to_end(&mut target)?;
     Ok(OsString::from_vec(target).into())
+}
+
+/// The time as a zip keeps it, where it can: a zip knows no year before 1980.
+fn stamp(time: SystemTime) -> Option<zip::DateTime> {
+    let time = chrono::DateTime::<chrono::Local>::from(time);
+    zip::DateTime::from_date_and_time(
+        time.year().try_into().ok()?,
+        time.month().try_into().ok()?,
+        time.day().try_into().ok()?,
+        time.hour().try_into().ok()?,
+        time.minute().try_into().ok()?,
+        time.second().try_into().ok()?,
+    )
+    .ok()
+}
+
+/// A member's path as a zip names it.
+fn name(path: &Path, is_dir: bool) -> io::Result<String> {
+    let name = path.to_str().ok_or_else(|| {
+        let text = format!("{} is a name a zip cannot keep", path.display());
+        io::Error::new(io::ErrorKind::InvalidInput, text)
+    })?;
+    Ok(format!("{name}{}", if is_dir { "/" } else { "" }))
+}
+
+/// Writes into `new` a zip of these members. What `original` has of them goes over
+/// as it is there, compressed or not, in the order it has there: some zips are read
+/// by programs that want a certain member first.
+pub(super) fn write(original: File, new: File, members: &Members) -> io::Result<()> {
+    let mut source = ZipArchive::new(BufReader::new(original))?;
+    let mut writer = ZipWriter::new(BufWriter::new(new));
+    writer.set_raw_comment(source.comment().into())?;
+    let mut stored: Vec<(usize, &Path, bool)> = members
+        .all()
+        .filter_map(|(path, member)| match member.origin {
+            Origin::Stored { ordinal, .. } => Some((ordinal, path, member.kind == Kind::Dir)),
+            _ => None,
+        })
+        .collect();
+    stored.sort();
+    for (ordinal, path, is_dir) in stored {
+        writer.raw_copy_file_rename(source.by_index_raw(ordinal)?, name(path, is_dir)?)?;
+    }
+    for (path, member) in members.all() {
+        match &member.origin {
+            Origin::Bare if member.kind == Kind::Dir => {
+                writer.add_directory(name(path, false)?, SimpleFileOptions::default())?;
+            }
+            Origin::Waiting(spool) => {
+                let mut options = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Deflated)
+                    .unix_permissions(member.mode.unwrap_or(0o644))
+                    .large_file(member.size >= u64::from(u32::MAX));
+                if let Some(stamp) = member.modified.and_then(stamp) {
+                    options = options.last_modified_time(stamp);
+                }
+                writer.start_file(name(path, false)?, options)?;
+                io::copy(&mut File::open(spool)?, &mut writer)?;
+            }
+            _ => {}
+        }
+    }
+    let new = writer.finish()?.into_inner().map_err(io::Error::from)?;
+    new.sync_all()
 }

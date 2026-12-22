@@ -101,6 +101,36 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// Sets the permission bits of a file or a directory, as `0o644`.
     fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()>;
 
+    /// Gives a file just written the time and the permission bits of its original. A
+    /// backend that cannot keep them does nothing.
+    fn set_attributes(
+        &self,
+        _path: &Path,
+        _modified: Option<SystemTime>,
+        _mode: Option<u32>,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Whether the times and the permission bits of its listings are the files' own,
+    /// to the second: a copy that comes out of it gets them.
+    fn keeps_attributes(&self) -> bool {
+        false
+    }
+
+    /// Before work of many steps, as a copy: a backend that writes its file anew for
+    /// every change may hold the changes back until [`Backend::settle`], which
+    /// follows whatever becomes of the work, and says so by true. Its listings show
+    /// the changes at once, but only `settle` tells whether they were kept.
+    fn hold(&self) -> bool {
+        false
+    }
+
+    /// Writes what was held back since [`Backend::hold`].
+    fn settle(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Removes a file, or a link without what it points to.
     fn remove_file(&self, path: &Path) -> io::Result<()>;
 
