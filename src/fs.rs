@@ -1,7 +1,8 @@
 //! What a pane lists and the file operations act on: a tree of directories behind a
-//! [`Backend`]. The local disk is one backend; nothing outside this module knows which
-//! one it talks to.
+//! [`Backend`]. The local disk is one backend and an FTP server another; what lists and
+//! copies does not know which one it talks to.
 
+pub mod ftp;
 pub mod local;
 
 use std::ffi::{OsStr, OsString};
@@ -30,6 +31,11 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// What stands before the path in a pane's header; empty for the local disk. Two
     /// backends with the same label show the same tree.
     fn label(&self) -> String;
+
+    /// What the user should know about the location while it is shown, in a few words.
+    fn caution(&self) -> Option<&'static str> {
+        None
+    }
 
     fn list(&self, dir: &Path) -> io::Result<Vec<Entry>>;
 
@@ -78,6 +84,11 @@ impl Location {
             backend: Arc::new(local::Local),
             dir,
         }
+    }
+
+    /// Whether the directory is on the local disk.
+    pub fn is_local(&self) -> bool {
+        self.backend.local_path(&self.dir).is_some()
     }
 
     pub fn title(&self) -> String {

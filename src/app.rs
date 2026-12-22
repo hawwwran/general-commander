@@ -15,10 +15,13 @@ use iced::keyboard::{
 use iced::widget::{button, center, column, container, opaque, row, stack, text};
 use iced::{Element, Length, Size, Subscription, Task, window};
 
+use crate::connect::{self, Plan};
 use crate::dialog::{self, Dialog};
 use crate::editor;
+use crate::fs::ftp::{Failure, Security};
 use crate::fs::{self, Entry, Location};
 use crate::launcher;
+use crate::netrc::Netrc;
 use crate::ops::{self, Existing, Job, Tracker, Transfer};
 use crate::pane::{self, Motion, Pane};
 use crate::theme;
@@ -38,6 +41,8 @@ const BAR: [(&str, Named); 6] = [
     ("F7 New folder", Named::F7),
     ("F8 Delete", Named::F8),
 ];
+/// The buttons for the keys that go with Ctrl.
+const BAR_CTRL: [(&str, &str); 2] = [("Ctrl+F FTP", "f"), ("Ctrl+D Disconnect", "d")];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -74,6 +79,9 @@ pub enum Message {
     Changed(Side, Result<OsString, String>),
     JobDone(Result<(), String>),
     CancelJob,
+    /// The login the attempt of that number ended with.
+    Connected(u64, Result<Location, Failure>),
+    CancelConnect,
     Tick,
     #[cfg(feature = "tasket")]
     Probe(tasket_probe::Message),
@@ -83,6 +91,7 @@ pub enum Message {
 enum Modal {
     Ask(Dialog, Pending),
     Working(Working),
+    Connecting(Connecting),
     /// Takes the whole window, not a box over it.
     Viewing(Box<Viewer>),
 }
@@ -93,6 +102,19 @@ enum Pending {
     Jobs(Vec<Job>),
     NewFolder(Side),
     Rename(Side, OsString),
+    /// The server to connect the pane to, with the logins `.netrc` knows.
+    Connect(Side, Netrc),
+    Password(Side, Plan),
+    /// Whether to log in without encryption, after encryption failed.
+    Unencrypted(Side, Plan),
+}
+
+struct Connecting {
+    /// Tells this login from one the user gave up on, which may still answer.
+    attempt: u64,
+    side: Side,
+    plan: Plan,
+    security: Security,
 }
 
 struct Working {
@@ -105,6 +127,11 @@ pub struct App {
     active: Side,
     modal: Option<Modal>,
     window_height: f32,
+    /// Where each pane was on the local disk before it went to a server.
+    local_before: [Option<Location>; 2],
+    connect_attempts: u64,
+    /// The `.netrc` the logins are read from, each time a connection is asked for.
+    netrc: Option<PathBuf>,
     #[cfg(feature = "tasket")]
     probe: tasket_probe::Probe,
 }
@@ -116,7 +143,8 @@ impl App {
         let started_in = std::env::current_dir().unwrap_or_else(|_| home.clone());
         let (left, list_left) = Pane::new(Location::local(started_in));
         let (right, list_right) = Pane::new(Location::local(home));
-        let app = Self::with(left, right);
+        let mut app = Self::with(left, right);
+        app.netrc = Netrc::path();
         let tasks = Task::batch([
             list_left.map(|message| Message::Pane(Side::Left, message)),
             list_right.map(|message| Message::Pane(Side::Right, message)),
@@ -127,9 +155,16 @@ impl App {
         (app, tasks)
     }
 
+    /// Without the user's `.netrc`: a test must not depend on it, nor show what is in it.
     #[cfg(test)]
     pub fn showing(left: Location, right: Location) -> Self {
         Self::with(Pane::new(left).0, Pane::new(right).0)
+    }
+
+    #[cfg(test)]
+    pub fn reading_netrc(mut self, path: PathBuf) -> Self {
+        self.netrc = Some(path);
+        self
     }
 
     fn with(left: Pane, right: Pane) -> Self {
@@ -138,6 +173,9 @@ impl App {
             active: Side::Left,
             modal: None,
             window_height: 0.0,
+            local_before: [None, None],
+            connect_attempts: 0,
+            netrc: None,
             #[cfg(feature = "tasket")]
             probe: tasket_probe::Probe::new(),
         }
@@ -217,6 +255,13 @@ impl App {
                 }
                 Task::none()
             }
+            Message::Connected(attempt, opened) => self.connected(attempt, opened),
+            Message::CancelConnect => {
+                if matches!(self.modal, Some(Modal::Connecting(_))) {
+                    self.modal = None;
+                }
+                Task::none()
+            }
             Message::Tick => Task::none(),
             #[cfg(feature = "tasket")]
             Message::Probe(message) => self.probe.update(message).map(Message::Probe),
@@ -232,6 +277,12 @@ impl App {
             Some(Modal::Working(working)) => {
                 if matches!(key, Key::Named(Named::Escape)) {
                     working.tracker.cancel();
+                }
+                return Task::none();
+            }
+            Some(Modal::Connecting(_)) => {
+                if matches!(key, Key::Named(Named::Escape)) {
+                    self.modal = None;
                 }
                 return Task::none();
             }
@@ -264,6 +315,8 @@ impl App {
             Key::Named(Named::Insert) => pane::Message::Select { advance: true },
             Key::Named(Named::Space) => pane::Message::Select { advance: false },
             Key::Character("r" | "R") if modifiers.command() => pane::Message::Reload,
+            Key::Character("f" | "F") if modifiers.command() => return self.ask_connect(),
+            Key::Character("d" | "D") if modifiers.command() => return self.disconnect(),
             _ => return Task::none(),
         };
         self.pane(self.active, message)
@@ -280,6 +333,12 @@ impl App {
     fn refresh(&mut self, side: Side, focus: Option<OsString>) -> Task<Message> {
         self.panes[side.index()]
             .refresh(focus)
+            .map(move |message| Message::Pane(side, message))
+    }
+
+    fn open(&mut self, side: Side, location: Location) -> Task<Message> {
+        self.panes[side.index()]
+            .open(location)
             .map(move |message| Message::Pane(side, message))
     }
 
@@ -452,6 +511,99 @@ impl App {
         self.ask(dialog, Pending::Rename(self.active, name))
     }
 
+    /// Ctrl+F: which server the active pane is to show.
+    fn ask_connect(&mut self) -> Task<Message> {
+        let netrc = self.netrc.as_deref().map(Netrc::read).unwrap_or_default();
+        let dialog = Dialog::input(
+            "Connect to FTP",
+            "Server, as ftp.example.org or user@ftp.example.org:2121",
+            String::new(),
+            "Connect",
+        )
+        .with_choices(netrc.machines().map(str::to_owned).collect());
+        self.ask(dialog, Pending::Connect(self.active, netrc))
+    }
+
+    fn connect_to(&mut self, side: Side, typed: &str, netrc: &Netrc) -> Task<Message> {
+        let plan = match connect::plan(typed, netrc) {
+            Ok(plan) => plan,
+            Err(why) => {
+                self.panes[side.index()].notify(why.to_owned());
+                return Task::none();
+            }
+        };
+        if !plan.needs_password {
+            return self.connect(side, plan, Security::Tls);
+        }
+        let line = format!("Password of {} at {}", plan.account.user, plan.account.host);
+        let dialog = Dialog::secret("Connect to FTP", &line, "Connect");
+        self.ask(dialog, Pending::Password(side, plan))
+    }
+
+    fn connect(&mut self, side: Side, plan: Plan, security: Security) -> Task<Message> {
+        self.connect_attempts += 1;
+        let attempt = self.connect_attempts;
+        self.modal = Some(Modal::Connecting(Connecting {
+            attempt,
+            side,
+            plan: plan.clone(),
+            security,
+        }));
+        Task::perform(connect::open(plan, security), move |opened| {
+            Message::Connected(attempt, opened)
+        })
+    }
+
+    fn connected(&mut self, attempt: u64, opened: Result<Location, Failure>) -> Task<Message> {
+        let waited_for = matches!(
+            &self.modal,
+            Some(Modal::Connecting(connecting)) if connecting.attempt == attempt
+        );
+        let Some(Modal::Connecting(connecting)) = self.modal.take_if(|_| waited_for) else {
+            return Task::none();
+        };
+        let side = connecting.side;
+        let pane = &mut self.panes[side.index()];
+        match opened {
+            Ok(location) => {
+                if pane.location().is_local() {
+                    self.local_before[side.index()] = Some(pane.location().clone());
+                }
+                self.open(side, location)
+            }
+            // Never without asking: the password would go over the network as it is.
+            Err(Failure::Unsecured(why)) if connecting.security == Security::Tls => {
+                let host = &connecting.plan.account.host;
+                let lines = vec![
+                    format!("The connection to {host} could not be encrypted:"),
+                    why,
+                    "Connect without encryption? The password and the files can then be \
+                     read on the network."
+                        .to_owned(),
+                ];
+                // Enter is on Cancel.
+                let dialog = Dialog::confirm("No encryption", lines, &["Connect unencrypted"], 1);
+                self.ask(dialog, Pending::Unencrypted(side, connecting.plan))
+            }
+            Err(failure) => {
+                pane.notify(failure.to_string());
+                Task::none()
+            }
+        }
+    }
+
+    /// Ctrl+D: the active pane leaves the server for where it was on the local disk.
+    fn disconnect(&mut self) -> Task<Message> {
+        let side = self.active;
+        if self.panes[side.index()].location().is_local() {
+            return Task::none();
+        }
+        let back = self.local_before[side.index()].take().unwrap_or_else(|| {
+            Location::local(std::env::home_dir().unwrap_or_else(|| PathBuf::from("/")))
+        });
+        self.open(side, back)
+    }
+
     fn answer(&mut self, outcome: dialog::Outcome) -> Task<Message> {
         let (button, input) = match outcome {
             dialog::Outcome::Open => return Task::none(),
@@ -471,6 +623,14 @@ impl App {
             },
             Pending::NewFolder(side) => self.make_folder(side, input.unwrap_or_default()),
             Pending::Rename(side, from) => self.rename(side, from, input.unwrap_or_default()),
+            Pending::Connect(side, netrc) => {
+                self.connect_to(side, &input.unwrap_or_default(), &netrc)
+            }
+            Pending::Password(side, mut plan) => {
+                plan.account.password = input.unwrap_or_default();
+                self.connect(side, plan, Security::Tls)
+            }
+            Pending::Unencrypted(side, plan) => self.connect(side, plan, Security::Plain),
         }
     }
 
@@ -577,6 +737,7 @@ impl App {
             None => None,
             Some(Modal::Ask(dialog, _)) => Some(dialog.view().map(Message::Dialog)),
             Some(Modal::Working(working)) => Some(working.view()),
+            Some(Modal::Connecting(connecting)) => Some(connecting.view()),
             Some(Modal::Viewing(_)) => None,
         };
         let content: Element<'_, Message> = match (&self.modal, over) {
@@ -614,15 +775,41 @@ impl Working {
     }
 }
 
-fn bar<'a>() -> Element<'a, Message> {
-    let buttons = row(BAR.iter().map(|(label, key)| {
-        here(
-            button(text(*label).size(13))
-                .style(button::secondary)
-                .padding([4.0, 12.0])
-                .on_press(Message::Key(Key::Named(*key), Modifiers::empty())),
+#[cfg_attr(feature = "tasket", tasket_probe_macros::locate)]
+impl Connecting {
+    fn view(&self) -> Element<'_, Message> {
+        let account = &self.plan.account;
+        dialog::card(
+            column![
+                text("Connecting").size(18),
+                plain(format!("{} at {}", account.user, account.host)),
+                button(text("Cancel"))
+                    .style(button::secondary)
+                    .on_press(Message::CancelConnect),
+            ]
+            .spacing(12)
+            .into(),
         )
-    }))
+    }
+}
+
+fn bar<'a>() -> Element<'a, Message> {
+    let function_keys = BAR
+        .iter()
+        .map(|(label, key)| (*label, Key::Named(*key), Modifiers::empty()));
+    let with_ctrl = BAR_CTRL
+        .iter()
+        .map(|(label, key)| (*label, Key::Character((*key).into()), Modifiers::CTRL));
+    let buttons = row(function_keys
+        .chain(with_ctrl)
+        .map(|(label, key, modifiers)| {
+            here(
+                button(text(label).size(13))
+                    .style(button::secondary)
+                    .padding([4.0, 12.0])
+                    .on_press(Message::Key(key, modifiers)),
+            )
+        }))
     .spacing(6);
     container(buttons)
         .height(BAR_HEIGHT)

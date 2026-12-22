@@ -3,12 +3,15 @@
 //! `GENERAL_COMMANDER_SNAPSHOTS=<dir>` also writes each screen as a PNG there, to look at.
 
 use std::fs;
+use std::sync::Arc;
 
 use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::{Size, Theme};
 use iced_test::Simulator;
 
 use crate::app::{App, Message, Side};
+use crate::dialog;
+use crate::fs::ftp::{Failure, fake::FakeServer};
 use crate::fs::{Backend, Location, local::Local};
 use crate::pane;
 use crate::testdir::TestDir;
@@ -169,6 +172,8 @@ fn the_bar_names_the_function_keys() {
         "F6 Move",
         "F7 New folder",
         "F8 Delete",
+        "Ctrl+F FTP",
+        "Ctrl+D Disconnect",
     ] {
         assert!(ui.find(text).is_ok(), "{text} is not on the bar");
     }
@@ -227,4 +232,147 @@ fn f3_shows_the_file_and_escape_brings_the_panes_back() {
     key(&mut app, Named::Escape);
     assert!(app.viewer().is_none());
     assert!(screen(&app).find("F5 Copy").is_ok());
+}
+
+fn ctrl(app: &mut App, character: &str) {
+    let _ = app.update(Message::Key(
+        Key::Character(character.into()),
+        Modifiers::CTRL,
+    ));
+}
+
+fn dialog(app: &mut App, message: dialog::Message) {
+    let _ = app.update(Message::Dialog(message));
+}
+
+/// What the pane's task does once its location is read.
+fn listed(app: &mut App, side: Side, generation: u64, location: &Location) {
+    let listing = location.backend.list(&location.dir);
+    let listed = pane::Message::Listed {
+        generation,
+        listing: listing.map_err(|err| err.to_string()),
+    };
+    let _ = app.update(Message::Pane(side, listed));
+}
+
+#[test]
+fn ctrl_f_connects_a_pane_to_a_server_and_ctrl_d_brings_it_back() {
+    let (left, right, home) = (TestDir::new(), TestDir::new(), TestDir::new());
+    fs::write(left.path().join("local.txt"), b"here").unwrap();
+    let server = FakeServer::start();
+    fs::write(server.root().join("remote.txt"), b"there").unwrap();
+    let netrc = home.path().join("netrc");
+    fs::write(
+        &netrc,
+        "machine 127.0.0.1 login user password secret\nmachine files.example.org login bob\n",
+    )
+    .unwrap();
+    let mut app = app(&left, &right).reading_netrc(netrc);
+
+    ctrl(&mut app, "f");
+    keep(&app, "connect");
+    {
+        let mut ui = screen(&app);
+        for text in ["Connect to FTP", "127.0.0.1", "files.example.org"] {
+            assert!(ui.find(text).is_ok(), "{text} is not in the dialog");
+        }
+    }
+    let address = format!("127.0.0.1:{}", server.account().port);
+    dialog(&mut app, dialog::Message::Typed(address.clone()));
+    dialog(&mut app, dialog::Message::Submitted);
+    assert!(screen(&app).find("user at 127.0.0.1").is_ok());
+
+    // The server has no TLS, and the app does not go on without it by itself.
+    let refused = Failure::Unsecured("the server refused (502 Not on offer)".to_owned());
+    let _ = app.update(Message::Connected(1, Err(refused)));
+    keep(&app, "no-encryption");
+    assert!(screen(&app).find("Connect unencrypted").is_ok());
+    assert!(
+        screen(&app)
+            .find("the server refused (502 Not on offer)")
+            .is_ok()
+    );
+    dialog(&mut app, dialog::Message::Pressed(0));
+    assert!(screen(&app).find("Connecting").is_ok());
+
+    let there = Location {
+        backend: Arc::new(server.connect()),
+        dir: "/".into(),
+    };
+    let _ = app.update(Message::Connected(2, Ok(there.clone())));
+    listed(&mut app, Side::Left, 2, &there);
+    keep(&app, "ftp-pane");
+    {
+        let mut ui = screen(&app);
+        for text in [
+            format!("ftp://user@{address}/").as_str(),
+            "not encrypted",
+            "remote.txt",
+        ] {
+            assert!(ui.find(text).is_ok(), "{text} is not on the window");
+        }
+        assert!(ui.find("local.txt").is_err());
+    }
+
+    ctrl(&mut app, "d");
+    listed(
+        &mut app,
+        Side::Left,
+        3,
+        &Location::local(left.path().to_owned()),
+    );
+    let mut ui = screen(&app);
+    assert!(ui.find("local.txt").is_ok());
+    assert!(ui.find("not encrypted").is_err());
+}
+
+#[test]
+fn a_login_without_a_password_in_netrc_asks_for_it() {
+    let (left, right, home) = (TestDir::new(), TestDir::new(), TestDir::new());
+    let netrc = home.path().join("netrc");
+    fs::write(&netrc, "machine files.example.org login bob\n").unwrap();
+    let mut app = app(&left, &right).reading_netrc(netrc);
+
+    ctrl(&mut app, "f");
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::Enter);
+    keep(&app, "password");
+    assert!(
+        screen(&app)
+            .find("Password of bob at files.example.org")
+            .is_ok()
+    );
+    dialog(&mut app, dialog::Message::Typed("hunter2".to_owned()));
+    assert!(
+        screen(&app).find("hunter2").is_err(),
+        "the password is drawn as dots"
+    );
+    dialog(&mut app, dialog::Message::Submitted);
+    assert!(screen(&app).find("bob at files.example.org").is_ok());
+
+    // Given up on: the answer that comes late changes nothing.
+    key(&mut app, Named::Escape);
+    let late = Failure::Other("too late".to_owned());
+    let _ = app.update(Message::Connected(1, Err(late)));
+    let mut ui = screen(&app);
+    assert!(ui.find("too late").is_err());
+    assert!(ui.find("F5 Copy").is_ok());
+}
+
+#[test]
+fn an_address_that_cannot_be_is_said_under_the_pane() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    let mut app = app(&left, &right);
+    ctrl(&mut app, "f");
+    assert!(screen(&app).find("Connect to FTP").is_ok());
+    dialog(
+        &mut app,
+        dialog::Message::Typed("sftp://files.example.org".to_owned()),
+    );
+    dialog(&mut app, dialog::Message::Submitted);
+    assert!(
+        screen(&app)
+            .find("Only ftp:// addresses can be opened")
+            .is_ok()
+    );
 }

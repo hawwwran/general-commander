@@ -2,10 +2,12 @@
 
 mod app;
 mod config;
+mod connect;
 mod dialog;
 mod editor;
 mod fs;
 mod launcher;
+mod netrc;
 mod ops;
 mod pane;
 mod spawn;

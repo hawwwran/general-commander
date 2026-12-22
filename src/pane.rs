@@ -121,6 +121,11 @@ impl Pane {
         &self.location
     }
 
+    /// Shows another directory, of whatever backend, once it is read.
+    pub fn open(&mut self, location: Location) -> Task<Message> {
+        self.go(location, None, false)
+    }
+
     /// Says under the list that something failed.
     pub fn notify(&mut self, text: String) {
         self.notice = Some(Notice { text, failed: true });
@@ -399,7 +404,13 @@ impl Pane {
 #[cfg_attr(feature = "tasket", tasket_probe_macros::locate)]
 impl Pane {
     pub fn view(&self, active: bool) -> Element<'_, Message> {
-        let header = container(plain(self.location.title()))
+        let caution = self.location.backend.caution().unwrap_or_default();
+        let title = row![
+            plain(self.location.title()).width(Length::Fill),
+            plain(caution)
+        ]
+        .spacing(COLUMN_GAP);
+        let header = container(title)
             .height(HEADER_HEIGHT)
             .width(Length::Fill)
             .padding(SIDE_PADDING)

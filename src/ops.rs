@@ -414,6 +414,7 @@ mod tests {
 
     use super::*;
     use crate::fs::Progress;
+    use crate::fs::ftp::fake::FakeServer;
     use crate::fs::local::Local;
     use crate::testdir::TestDir;
 
@@ -484,6 +485,29 @@ mod tests {
 
     fn text(path: PathBuf) -> String {
         fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn a_tree_goes_to_an_ftp_server_and_comes_back() {
+        let (from, back) = (TestDir::new(), TestDir::new());
+        tree(from.path());
+        let server = FakeServer::start();
+        let there = Location {
+            backend: Arc::new(server.connect()),
+            dir: "/".into(),
+        };
+
+        let tracker = Tracker::default();
+        let up = Job::Copy(transfer(local(from.path()), there.clone(), Existing::Skip));
+        run(&up, &tracker).unwrap();
+        assert_eq!(text(server.root().join("sub/deep/c.txt")), "gamma");
+        assert_eq!(tracker.state().done, 3);
+
+        let down = Job::Move(transfer(there.clone(), local(back.path()), Existing::Skip));
+        run(&down, &Tracker::default()).unwrap();
+        assert_eq!(text(back.path().join("a.txt")), "alpha");
+        assert_eq!(text(back.path().join("sub/b.txt")), "beta");
+        assert!(there.backend.list(&there.dir).unwrap().is_empty());
     }
 
     #[test]
