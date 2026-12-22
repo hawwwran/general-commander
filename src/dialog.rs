@@ -58,6 +58,8 @@ pub struct Dialog {
     picked: Option<usize>,
     buttons: Vec<&'static str>,
     focus: usize,
+    /// A key that presses a button wherever the focus is.
+    shortcut: Option<(Named, usize)>,
 }
 
 impl Dialog {
@@ -80,6 +82,7 @@ impl Dialog {
             picked: None,
             focus: focus.min(buttons.len() - 1),
             buttons,
+            shortcut: None,
         }
     }
 
@@ -93,6 +96,7 @@ impl Dialog {
             picked: None,
             buttons: vec![button, "Cancel"],
             focus: 0,
+            shortcut: None,
         }
     }
 
@@ -102,6 +106,13 @@ impl Dialog {
             secret: true,
             ..Self::input(title, line, String::new(), button)
         }
+    }
+
+    /// The key presses that button, whichever one Enter is on. The button's label
+    /// is where the user learns of the key.
+    pub fn with_shortcut(mut self, key: Named, button: usize) -> Self {
+        self.shortcut = Some((key, button));
+        self
     }
 
     pub fn with_choices(mut self, choices: Vec<Choice>) -> Self {
@@ -151,6 +162,11 @@ impl Dialog {
 
     pub fn key(&mut self, key: &Key) -> Outcome {
         let last = self.buttons.len() - 1;
+        if let (Key::Named(named), Some((shortcut, button))) = (key, self.shortcut)
+            && *named == shortcut
+        {
+            return self.choose(button);
+        }
         match key.as_ref() {
             Key::Named(Named::Escape) => return Outcome::Cancelled,
             Key::Named(Named::Enter) => return self.choose(self.focus),
@@ -268,6 +284,21 @@ mod tests {
 
         key(&mut dialog, Named::ArrowLeft);
         key(&mut dialog, Named::ArrowLeft);
+        assert!(matches!(
+            key(&mut dialog, Named::Enter),
+            Outcome::Chosen { button: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn a_shortcut_presses_its_button_wherever_the_focus_is() {
+        let buttons = ["Copy", "Copy in the background (F2)"];
+        let mut dialog = Dialog::confirm("Copy", vec![], &buttons, 0).with_shortcut(Named::F2, 1);
+        assert!(matches!(
+            key(&mut dialog, Named::F2),
+            Outcome::Chosen { button: 1, .. }
+        ));
+        assert!(matches!(key(&mut dialog, Named::F3), Outcome::Open));
         assert!(matches!(
             key(&mut dialog, Named::Enter),
             Outcome::Chosen { button: 0, .. }

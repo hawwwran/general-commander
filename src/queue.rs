@@ -1,9 +1,9 @@
-//! Copies that go on behind the window, one after another, and the list of them the
-//! queue's own window shows.
+//! Jobs that go on behind the window, one after another, and the list of them the
+//! queue's own window shows: copies, moves and deletions.
 //!
-//! A copy is measured before it starts, so that its bar can show a part of the whole.
-//! One that stops, because it failed or the user stopped it, stays in the list with
-//! what stopped it, and the next one starts.
+//! A copy or a move is measured before it starts, so that its bar can show a part of
+//! the whole. A job that stops, because it failed or the user stopped it, stays in the
+//! list with what stopped it, and the next one starts.
 
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use iced::widget::{button, column, container, progress_bar, row, scrollable, spa
 use iced::{Element, Length, Task};
 
 use crate::fs;
-use crate::ops::{self, CANCELLED, Job, Tracker, Transfer};
+use crate::ops::{self, CANCELLED, Job, Tracker};
 use crate::pane;
 use crate::theme;
 use crate::ui::{here, plain};
@@ -50,13 +50,13 @@ enum Stage {
 
 struct Queued {
     id: u64,
-    /// What is copied, in a few words: `"notes.txt"`, `3 items`.
+    /// What the job is done to, in a few words: `"notes.txt"`, `3 items`.
     what: String,
-    from: String,
-    to: String,
+    /// The folder it is taken from and, unless it is deleted, the one it goes to.
+    places: String,
     tracker: Arc<Tracker>,
     stage: Stage,
-    transfer: Transfer,
+    job: Job,
 }
 
 #[derive(Default)]
@@ -66,17 +66,22 @@ pub struct Queue {
 }
 
 impl Queue {
-    /// Puts the copy at the end of the queue; it starts at once when nothing runs.
-    pub fn add(&mut self, what: String, transfer: Transfer) -> Task<Message> {
+    /// Puts the job at the end of the queue; it starts at once when nothing runs.
+    pub fn add(&mut self, what: String, job: Job) -> Task<Message> {
         self.ids += 1;
+        let places = match &job {
+            Job::Copy(transfer) | Job::Move(transfer) => {
+                format!("{}  to  {}", transfer.from.title(), transfer.to.title())
+            }
+            Job::Delete { from, .. } => from.title(),
+        };
         self.jobs.push(Queued {
             id: self.ids,
             what,
-            from: transfer.from.title(),
-            to: transfer.to.title(),
+            places,
             tracker: Arc::new(Tracker::default()),
             stage: Stage::Waiting,
-            transfer,
+            job,
         });
         self.start_next()
     }
@@ -127,7 +132,7 @@ impl Queue {
                 let stopped =
                     |job: &&mut Queued| job.id == id && matches!(job.stage, Stage::Stopped(_));
                 if let Some(job) = self.jobs.iter_mut().find(stopped) {
-                    job.transfer.resume = true;
+                    job.job = job.job.clone().resumed();
                     job.tracker = Arc::new(Tracker::default());
                     job.stage = Stage::Waiting;
                 }
@@ -148,17 +153,16 @@ impl Queue {
         let Some(next) = self.jobs.iter_mut().find(waiting) else {
             return Task::none();
         };
-        let transfer = next.transfer.clone();
+        let job = next.job.clone();
         next.stage = Stage::Running;
         let (id, tracker) = (next.id, Arc::clone(&next.tracker));
-        let job = Job::Copy(transfer);
-        let copy = move || {
-            // A folder that cannot be read stops the copy itself, with a better word
+        let work = move || {
+            // A folder that cannot be read stops the job itself, with a better word
             // on it than the measuring has; until then the bar stays empty.
             let _ = ops::measure(&job, &tracker);
             ops::run(&job, &tracker)
         };
-        Task::perform(fs::off_thread(copy), move |ended| Message::Ended(id, ended))
+        Task::perform(fs::off_thread(work), move |ended| Message::Ended(id, ended))
     }
 }
 
@@ -227,15 +231,16 @@ impl Queued {
         let status = match &self.stage {
             Stage::Waiting => "Waiting".to_owned(),
             Stage::Running if state.total.is_some() => format!("{:.0} %", part * 100.0),
+            // What is deleted is not measured: there is no part of a whole to show.
+            Stage::Running if matches!(self.job, Job::Delete { .. }) => "Running".to_owned(),
             Stage::Running => "Counting".to_owned(),
             Stage::Done => "Done".to_owned(),
             Stage::Stopped(_) => "Stopped".to_owned(),
         };
-        let mut counted = format!(
-            "Copied: {}, {} bytes",
-            state.done,
-            pane::grouped(state.bytes)
-        );
+        let mut counted = format!("{}: {}", self.job.verb(), state.done);
+        if !matches!(self.job, Job::Delete { .. }) {
+            counted.push_str(&format!(", {} bytes", pane::grouped(state.bytes)));
+        }
         if state.skipped > 0 {
             counted.push_str(&format!(", skipped: {}", state.skipped));
         }
@@ -257,6 +262,9 @@ impl Queued {
         .height(24);
         let action = match self.stage {
             Stage::Waiting | Stage::Running => Some(("Cancel", Message::Cancel(self.id))),
+            // A deletion that stopped would trip over what it deleted already; the
+            // user deletes the rest anew.
+            Stage::Stopped(_) if matches!(self.job, Job::Delete { .. }) => None,
             Stage::Stopped(_) => Some(("Retry", Message::Retry(self.id))),
             Stage::Done => None,
         };
@@ -271,11 +279,11 @@ impl Queued {
         container(
             column![
                 row![
-                    plain(format!("Copy {}", self.what)).width(Length::Fill),
+                    plain(format!("{} {}", self.job.name(), self.what)).width(Length::Fill),
                     text(status).size(13)
                 ]
                 .spacing(10),
-                plain(format!("{}  to  {}", self.from, self.to))
+                plain(self.places.as_str())
                     .size(12)
                     .style(|theme| theme::detail(theme, false)),
                 progress_bar(0.0..=1.0, part)
@@ -298,14 +306,14 @@ mod tests {
 
     use super::*;
     use crate::fs::{Entry, Location};
-    use crate::ops::Existing;
+    use crate::ops::{Existing, Transfer};
     use crate::testdir::TestDir;
 
-    fn copy_of(name: &str, from: &TestDir, to: &TestDir) -> Transfer {
+    fn copy_of(name: &str, from: &TestDir, to: &TestDir) -> Job {
         fs::write(from.path().join(name), "content").unwrap();
         let from = Location::local(from.path().to_owned());
         let entries: Vec<Entry> = from.backend.list(&from.dir).unwrap();
-        Transfer {
+        Job::Copy(Transfer {
             entries: entries
                 .into_iter()
                 .filter(|entry| entry.name == name)
@@ -314,7 +322,7 @@ mod tests {
             to: Location::local(to.path().to_owned()),
             existing: Existing::Skip,
             resume: false,
-        }
+        })
     }
 
     fn stages(queue: &Queue) -> Vec<&'static str> {
@@ -366,7 +374,7 @@ mod tests {
         // It waits its turn behind the copy that runs.
         let _ = queue.update(Message::Retry(1));
         assert_eq!(stages(&queue), ["waiting", "running"]);
-        assert!(queue.jobs[0].transfer.resume);
+        assert!(matches!(&queue.jobs[0].job, Job::Copy(transfer) if transfer.resume));
         assert!(
             !Arc::ptr_eq(&before, &queue.jobs[0].tracker),
             "counted anew"
@@ -399,6 +407,26 @@ mod tests {
         queue.cancel_all();
         let _ = queue.update(Message::Clear);
         assert_eq!(stages(&queue), ["running"], "it has not said it stopped");
+    }
+
+    #[test]
+    fn a_deletion_is_listed_by_its_own_name_and_folder() {
+        let (from, to) = (TestDir::new(), TestDir::new());
+        let Job::Copy(transfer) = copy_of("a", &from, &to) else {
+            unreachable!()
+        };
+        let delete = Job::Delete {
+            from: transfer.from.clone(),
+            entries: transfer.entries.clone(),
+            trash: false,
+        };
+        let mut queue = Queue::default();
+        let _ = queue.add("\"a\"".into(), delete);
+        let _ = queue.add("\"a\"".into(), Job::Move(transfer));
+        assert_eq!(queue.jobs[0].job.name(), "Delete");
+        assert_eq!(queue.jobs[0].places, from.path().display().to_string());
+        assert_eq!(queue.jobs[1].job.name(), "Move");
+        assert!(queue.jobs[1].places.contains("  to  "));
     }
 
     #[test]

@@ -40,8 +40,8 @@ to change, green for a file that can be run, and orange for what is selected.
 | Ctrl+L, a click on the path | Type the path of the folder to show; Enter goes there, Escape leaves it |
 | F3 | View the file: text, raw characters or hex (1, 2, 3 switch) |
 | F4 | Edit the file in an editor outside the app |
-| F2 | Copy to the other pane in the background |
-| Shift+F2 | Show the window of the copies in the background |
+| F2 | On the question before a copy, a move or a deletion: do it in the background |
+| Shift+F2 | Show the window of what runs in the background |
 | F5 | Copy to the other pane |
 | F6 | Move to the other pane |
 | Shift+F4 | New file: asks for a name, makes the file and opens it in the editor. A file of that name that is there is opened as it is |
@@ -59,17 +59,19 @@ to change, green for a file that can be run, and orange for what is selected.
 | Ctrl+W | Close the tab |
 | Ctrl+Tab, Ctrl+Shift+Tab | The next tab, the one before |
 
-F2 copies like F5, but in the background. The copy joins a queue that a window of its
-own lists: one copy runs at a time, each with a bar for how far it is, and Cancel stops
-one. The panes stay free meanwhile; a copy to or from a server logs in once more for
-itself. Closing the window of the panes while copies run leaves the queue's window up
+The question that comes before a copy, a move, a deletion or a synchronising has a
+button that does it in the background, and F2 presses it. The job joins a queue that a
+window of its own lists: one job runs at a time, each with a bar for how far it is, and
+Cancel stops one. The panes stay free meanwhile; a job on a server logs in once more
+for itself. Closing the window of the panes while jobs run leaves the queue's window up
 until they are through, and closing both stops them.
 
 Where a copy or a move finds files of the same names at the target, it asks first what
 to do with them: overwrite them, overwrite only those that are older than the file that
 comes, keep both (the new one as `name (2).txt`), skip them, or ask at each file. Asked
 at a file, the answer can be given for all that follow. Folders of the same name are
-merged. A copy in the background has nobody to ask, so it offers the other four.
+merged. In the background there is nobody to ask at each file, so F2 on that question
+asks once more, with the other four answers.
 
 A copy or a move that fails half way, as when a server drops the line, offers to try
 again, and a copy that stopped in the queue has a Retry button. Either goes on from

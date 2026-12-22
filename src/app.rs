@@ -49,8 +49,7 @@ const TICK: Duration = Duration::from_millis(150);
 const EDITS_TICK: Duration = Duration::from_secs(1);
 
 /// The bar under the panes: what its buttons say and the key each one stands for.
-const BAR: [(&str, &str, Named); 7] = [
-    ("F2", "Queue", Named::F2),
+const BAR: [(&str, &str, Named); 6] = [
     ("F3", "View", Named::F3),
     ("F4", "Edit", Named::F4),
     ("F5", "Copy", Named::F5),
@@ -170,22 +169,32 @@ fn pointer_moved(event: Event, _: event::Status, _: window::Id) -> Option<Messag
     None
 }
 
-/// What F2, F5 and F6 do with what is marked.
+/// What F5 and F6 do with what is marked.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Carry {
     Copy,
     Move,
-    /// A copy that goes on behind the window.
-    Queue,
+}
+
+/// What F2 does on the question before a job, in place of its answers.
+enum Background {
+    /// The job goes to the queue, with what it is done to in a few words.
+    Job(String, Job),
+    /// Files are in the way of a copy or a move to that side's folder. Nobody is in
+    /// front of the queue to be asked at each of them, so it is asked once more what
+    /// to do with all.
+    Ask(Carry, Location, Vec<Entry>, Side),
 }
 
 /// What the answer to a dialog sets off.
 enum Pending {
     /// A job for each button that does not cancel.
     Jobs(Vec<Job>),
-    /// A copy for the queue for each button that does not cancel, with what it copies
-    /// in a few words.
-    Queue(String, Vec<Transfer>),
+    /// A job for each answer, and after them the button F2 stands for.
+    JobsOrQueue(Vec<Job>, Background),
+    /// A job for the queue for each button that does not cancel, with what it is done
+    /// to in a few words.
+    Queue(String, Vec<Job>),
     NewFolder(Side),
     NewFile(Side),
     /// The permission bits to give those entries of the side's folder.
@@ -535,7 +544,7 @@ impl App {
             })),
             Message::Clipboard(text) => self.paste(text),
             Message::Pasting(Ok((from, entries))) => {
-                self.ask_carry(Carry::Copy, from, entries, self.active)
+                self.ask_carry(Carry::Copy, false, from, entries, self.active)
             }
             Message::Unpacking(Err(err)) | Message::Pasting(Err(err)) => {
                 self.panes[self.active.index()].current_mut().notify(err);
@@ -713,7 +722,6 @@ impl App {
                 return Task::none();
             }
             Key::Named(Named::F2) if modifiers.shift() => return self.show_queue(),
-            Key::Named(Named::F2) => return self.ask_transfer(Carry::Queue),
             Key::Named(Named::F3) => return self.view_file(),
             Key::Named(Named::F4) if modifiers.shift() => return self.ask_new_file(),
             Key::Named(Named::F4) => return self.edit_file(),
@@ -920,7 +928,7 @@ impl App {
         // Without a clipboard to read, what was copied here is still pasted.
         let own = |(copied, ..): &(String, _, _)| text.as_ref().is_none_or(|text| text == copied);
         if let Some((_, from, entries)) = self.copied.clone().filter(own) {
-            return self.ask_carry(Carry::Copy, from, entries, self.active);
+            return self.ask_carry(Carry::Copy, false, from, entries, self.active);
         }
         let paths = clipboard::paths_in(&text.unwrap_or_default());
         if paths.is_empty() {
@@ -1276,106 +1284,113 @@ impl App {
         opened
     }
 
-    /// F2, F5 and F6: what is marked in the active pane goes to the other pane's folder.
+    /// F5 and F6: what is marked in the active pane goes to the other pane's folder.
     fn ask_transfer(&mut self, carry: Carry) -> Task<Message> {
         let from = self.panes[self.active.index()].current();
         let (location, entries) = (from.location().clone(), from.marked());
-        self.ask_carry(carry, location, entries, self.active.other())
+        self.ask_carry(carry, false, location, entries, self.active.other())
     }
 
-    /// Asks before these entries of `from` go to the folder that side shows.
+    /// Asks before these entries of `from` go to the folder that side shows: now, or
+    /// with `background`, in the queue.
     fn ask_carry(
         &mut self,
         carry: Carry,
+        background: bool,
         from: Location,
         entries: Vec<Entry>,
-        to: Side,
+        target: Side,
     ) -> Task<Message> {
-        let to = self.panes[to.index()].current();
+        let to = self.panes[target.index()].current();
         if entries.is_empty() {
             return Task::none();
         }
-        let moving = carry == Carry::Move;
-        let verb = if moving { "Move" } else { "Copy" };
-        let clashes = to.count_held(&entries);
-        let mut lines = vec![
-            format!("{verb} {} to", described(&entries)),
-            to.location().title(),
-        ];
-        let transfer = |existing| Transfer {
-            from: from.clone(),
-            entries: entries.clone(),
-            to: to.location().clone(),
-            existing,
-            resume: false,
+        let (verb, title, in_background) = match carry {
+            Carry::Copy => (
+                "Copy",
+                "Copy in the background",
+                "Copy in the background (F2)",
+            ),
+            Carry::Move => (
+                "Move",
+                "Move in the background",
+                "Move in the background (F2)",
+            ),
         };
+        let clashes = to.count_held(&entries);
+        let what = described(&entries);
+        let mut lines = vec![format!("{verb} {what} to"), to.location().title()];
         let job = |existing| {
-            if moving {
-                Job::Move(transfer(existing))
-            } else {
-                Job::Copy(transfer(existing))
+            let transfer = Transfer {
+                from: from.clone(),
+                entries: entries.clone(),
+                to: to.location().clone(),
+                existing,
+                resume: false,
+            };
+            match carry {
+                Carry::Copy => Job::Copy(transfer),
+                Carry::Move => Job::Move(transfer),
             }
         };
-        if let Some(why) = transfer(Existing::Skip).refusal() {
+        let (Job::Copy(transfer) | Job::Move(transfer)) = job(Existing::Skip) else {
+            return Task::none();
+        };
+        if let Some(why) = transfer.refusal() {
             self.panes[self.active.index()]
                 .current_mut()
                 .notify(why.to_owned());
             return Task::none();
         }
-        let title = match carry {
-            Carry::Queue => "Copy in the background",
-            Carry::Copy | Carry::Move => verb,
-        };
-        let (dialog, answers) = if clashes == 0 {
+        if clashes == 0 {
             // Nothing of that name is there now. Should something turn up before the
             // job gets to it, it is left alone.
-            let dialog = Dialog::confirm(title, lines, &[verb], 0);
-            (dialog, vec![Existing::Skip])
-        } else {
-            lines.push(match (entries.len(), clashes) {
-                (1, _) => "It is there already.".to_owned(),
-                (_, 1) => "1 of them is there already.".to_owned(),
-                _ => format!("{clashes} of them are there already."),
-            });
-            // A copy in the background has nobody in front of it to ask.
-            let asks = carry != Carry::Queue;
-            let choices = [
-                ("Overwrite", Existing::Overwrite),
-                ("Overwrite older", Existing::Older),
-                ("Keep both", Existing::Rename),
-                ("Ask for each", Existing::Ask),
-                ("Skip existing", Existing::Skip),
-            ];
-            let (buttons, answers): (Vec<_>, Vec<_>) = choices
-                .into_iter()
-                .filter(|(_, existing)| asks || *existing != Existing::Ask)
-                .unzip();
-            // Enter is on the answer that loses nothing.
-            let dialog = Dialog::confirm(title, lines, &buttons, buttons.len() - 1);
-            (dialog, answers)
-        };
-        let pending = match carry {
-            Carry::Queue => {
-                let transfers = answers.into_iter().map(transfer).collect();
-                Pending::Queue(described(&entries), transfers)
+            let job = job(Existing::Skip);
+            if background {
+                return self.enqueue(what, job);
             }
-            Carry::Copy | Carry::Move => Pending::Jobs(answers.into_iter().map(job).collect()),
-        };
-        self.ask(dialog, pending)
+            let dialog =
+                Dialog::confirm(verb, lines, &[verb, in_background], 0).with_shortcut(Named::F2, 1);
+            let pending = Pending::JobsOrQueue(vec![job.clone()], Background::Job(what, job));
+            return self.ask(dialog, pending);
+        }
+        lines.push(match (entries.len(), clashes) {
+            (1, _) => "It is there already.".to_owned(),
+            (_, 1) => "1 of them is there already.".to_owned(),
+            _ => format!("{clashes} of them are there already."),
+        });
+        let choices = [
+            ("Overwrite", Existing::Overwrite),
+            ("Overwrite older", Existing::Older),
+            ("Keep both", Existing::Rename),
+            ("Ask for each", Existing::Ask),
+            ("Skip existing", Existing::Skip),
+        ];
+        let (mut buttons, answers): (Vec<_>, Vec<_>) = choices
+            .into_iter()
+            .filter(|(_, existing)| !background || *existing != Existing::Ask)
+            .unzip();
+        // Enter is on the answer that loses nothing.
+        let focus = buttons.len() - 1;
+        let jobs: Vec<Job> = answers.into_iter().map(job).collect();
+        if background {
+            let dialog = Dialog::confirm(title, lines, &buttons, focus);
+            return self.ask(dialog, Pending::Queue(what, jobs));
+        }
+        buttons.push(in_background);
+        let dialog =
+            Dialog::confirm(verb, lines, &buttons, focus).with_shortcut(Named::F2, jobs.len());
+        let asked_again = Background::Ask(carry, from.clone(), entries.clone(), target);
+        self.ask(dialog, Pending::JobsOrQueue(jobs, asked_again))
     }
 
-    /// The copy goes to the end of the queue, through connections of its own, so that
+    /// The job goes to the end of the queue, through connections of its own, so that
     /// the panes can go on asking their servers meanwhile.
-    fn enqueue(&mut self, what: String, transfer: Transfer) -> Task<Message> {
-        let transfer = Transfer {
-            from: transfer.from.apart(),
-            to: transfer.to.apart(),
-            ..transfer
-        };
+    fn enqueue(&mut self, what: String, job: Job) -> Task<Message> {
         let pane = self.panes[self.active.index()].current_mut();
         pane.clear_selection();
         pane.inform("Queued".to_owned());
-        let started = self.queue.add(what, transfer).map(Message::Queue);
+        let started = self.queue.add(what, job.apart()).map(Message::Queue);
         Task::batch([started, self.show_queue()])
     }
 
@@ -1437,21 +1452,24 @@ impl App {
         let what = described(&entries);
         let dialog = if trash {
             let lines = vec![format!("Move {what} to the trash?")];
-            Dialog::confirm("Delete", lines, &["Move to trash"], 0)
+            let buttons = ["Move to trash", "Move to trash in the background (F2)"];
+            Dialog::confirm("Delete", lines, &buttons, 0)
         } else {
             let lines = vec![
                 format!("Delete {what} for good?"),
                 "This cannot be undone.".to_owned(),
             ];
             // Enter is on Cancel.
-            Dialog::confirm("Delete", lines, &["Delete"], 1)
+            let buttons = ["Delete", "Delete in the background (F2)"];
+            Dialog::confirm("Delete", lines, &buttons, 2)
         };
         let job = Job::Delete {
             from: pane.location().clone(),
             entries,
             trash,
         };
-        self.ask(dialog, Pending::Jobs(vec![job]))
+        let pending = Pending::JobsOrQueue(vec![job.clone()], Background::Job(what, job));
+        self.ask(dialog.with_shortcut(Named::F2, 1), pending)
     }
 
     fn ask_new_folder(&mut self) -> Task<Message> {
@@ -1547,8 +1565,12 @@ impl App {
             pane::grouped(found.to_send()),
             pane::grouped(found.bytes)
         ));
-        let dialog = Dialog::confirm("Compare", lines, &["Synchronise"], 0);
-        self.ask(dialog, Pending::Jobs(vec![Job::Copy(transfer)]))
+        let buttons = ["Synchronise", "Synchronise in the background (F2)"];
+        let dialog = Dialog::confirm("Compare", lines, &buttons, 0).with_shortcut(Named::F2, 1);
+        let what = format!("{} items", pane::grouped(found.to_send()));
+        let job = Job::Copy(transfer);
+        let pending = Pending::JobsOrQueue(vec![job.clone()], Background::Job(what, job));
+        self.ask(dialog, pending)
     }
 
     /// Shift+F4: the name of a file to make and open in the editor.
@@ -1775,8 +1797,17 @@ impl App {
                 Some(job) => self.start(job),
                 None => Task::none(),
             },
-            Pending::Queue(what, transfers) => match transfers.into_iter().nth(button) {
-                Some(transfer) => self.enqueue(what, transfer),
+            Pending::JobsOrQueue(jobs, background) => {
+                match (jobs.into_iter().nth(button), background) {
+                    (Some(job), _) => self.start(job),
+                    (None, Background::Job(what, job)) => self.enqueue(what, job),
+                    (None, Background::Ask(carry, from, entries, target)) => {
+                        self.ask_carry(carry, true, from, entries, target)
+                    }
+                }
+            }
+            Pending::Queue(what, jobs) => match jobs.into_iter().nth(button) {
+                Some(job) => self.enqueue(what, job),
                 None => Task::none(),
             },
             Pending::NewFolder(side) => self.make_folder(side, input.unwrap_or_default()),

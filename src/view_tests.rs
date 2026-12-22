@@ -1001,6 +1001,52 @@ fn the_window_comes_back_with_the_tabs_it_had() {
 }
 
 #[test]
+fn f2_on_a_question_sends_a_move_or_a_deletion_to_the_queue() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    fs::write(left.path().join("a.txt"), "new").unwrap();
+    fs::write(left.path().join("b.txt"), "b").unwrap();
+    fs::write(right.path().join("a.txt"), "old").unwrap();
+    let mut app = app(&left, &right);
+
+    // A file is in the way: the queue has nobody to ask at each file, so it asks
+    // once, without that answer.
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::F6);
+    assert!(screen(&app).find("Ask for each").is_ok());
+    assert!(screen(&app).find("Move in the background (F2)").is_ok());
+    key(&mut app, Named::F2);
+    assert!(screen(&app).find("Move in the background").is_ok());
+    assert!(screen(&app).find("Ask for each").is_err());
+    assert_eq!(
+        app.queue_window(),
+        None,
+        "nothing is queued before the answer"
+    );
+    key(&mut app, Named::Enter);
+    assert!(screen(&app).find("Queued").is_ok());
+    assert!(queue_screen(&app).find("Move \"a.txt\"").is_ok());
+
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::F8);
+    assert!(
+        screen(&app)
+            .find("Move to trash in the background (F2)")
+            .is_ok()
+    );
+    key(&mut app, Named::Escape);
+    press(&mut app, Key::Named(Named::F8), Modifiers::SHIFT);
+    assert!(screen(&app).find("Delete in the background (F2)").is_ok());
+    keep(&app, "delete-question");
+    key(&mut app, Named::F2);
+    assert!(screen(&app).find("Queued").is_ok());
+    let mut ui = queue_screen(&app);
+    assert!(ui.find("Delete \"b.txt\"").is_ok());
+    assert!(ui.find("0 of 2 finished").is_ok());
+    // Nothing ran: a test does not run what the queue starts.
+    assert!(left.path().join("b.txt").exists());
+}
+
+#[test]
 fn f2_queues_a_copy_that_its_own_window_lists() {
     let (left, right) = (TestDir::new(), TestDir::new());
     fs::write(left.path().join("big.iso"), vec![b'x'; 4096]).unwrap();
@@ -1008,13 +1054,21 @@ fn f2_queues_a_copy_that_its_own_window_lists() {
     let mut app = app(&left, &right);
     assert_eq!(app.queue_window(), None);
 
-    for _ in 0..2 {
-        key(&mut app, Named::ArrowDown);
-        key(&mut app, Named::F2);
-        assert!(screen(&app).find("Copy in the background").is_ok());
-        key(&mut app, Named::Enter);
-        assert!(screen(&app).find("Queued").is_ok());
-    }
+    // In the list F2 does nothing: it is a key of the copy's question.
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::F2);
+    assert_eq!(app.queue_window(), None);
+    key(&mut app, Named::F5);
+    assert!(screen(&app).find("Copy in the background (F2)").is_ok());
+    keep(&app, "copy-question");
+    key(&mut app, Named::F2);
+    assert!(screen(&app).find("Queued").is_ok());
+
+    // The button does what the key does.
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::F5);
+    let _ = app.update(Message::Dialog(dialog::Message::Pressed(1)));
+    assert!(screen(&app).find("Queued").is_ok());
     let window = app.queue_window().expect("the queue's window was opened");
     {
         let mut ui = queue_screen(&app);

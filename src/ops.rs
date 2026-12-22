@@ -197,6 +197,39 @@ impl Job {
         self
     }
 
+    /// The job through connections of its own, for one that is to go on beside what
+    /// the panes ask for.
+    pub fn apart(self) -> Self {
+        let apart = |transfer: Transfer| Transfer {
+            from: transfer.from.apart(),
+            to: transfer.to.apart(),
+            ..transfer
+        };
+        match self {
+            Self::Copy(transfer) => Self::Copy(apart(transfer)),
+            Self::Move(transfer) => Self::Move(apart(transfer)),
+            Self::Delete {
+                from,
+                entries,
+                trash,
+            } => Self::Delete {
+                from: from.apart(),
+                entries,
+                trash,
+            },
+        }
+    }
+
+    /// What the job does, to go before what it does it to: "Copy 3 items".
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Copy(_) => "Copy",
+            Self::Move(_) => "Move",
+            Self::Delete { trash: true, .. } => "Move to the trash:",
+            Self::Delete { trash: false, .. } => "Delete",
+        }
+    }
+
     /// What the job did, for the line that reports it: "Copied: 3".
     pub fn verb(&self) -> &'static str {
         match self {
