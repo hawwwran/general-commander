@@ -35,9 +35,19 @@ fn main() -> iced::Result {
     run
 }
 
+/// What the app asks of Iced, the same in the tests that draw it.
+fn settings() -> iced::Settings {
+    iced::Settings {
+        default_text_size: 14.0.into(),
+        ..iced::Settings::default()
+    }
+}
+
 fn run() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
         .title("General Commander")
+        .settings(settings())
+        .theme(App::theme)
         .subscription(App::subscription)
         .window(window::Settings {
             size: iced::Size::new(1100.0, 700.0),

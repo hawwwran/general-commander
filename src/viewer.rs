@@ -20,7 +20,11 @@ use crate::pane::grouped;
 use crate::theme;
 use crate::ui::{here, plain};
 
-const STRIP_HEIGHT: f32 = 30.0;
+const STRIP_HEIGHT: f32 = 40.0;
+/// What the page keeps free above and under its rows.
+const PAGE_PADDING: f32 = 6.0;
+/// What the viewer draws above and under its rows.
+const AROUND_ROWS: f32 = 2.0 * STRIP_HEIGHT + 2.0 * PAGE_PADDING;
 const ROW_HEIGHT: f32 = 20.0;
 const TEXT_SIZE: f32 = 14.0;
 /// What text mode reads of a file.
@@ -134,7 +138,7 @@ impl Viewer {
     }
 
     pub fn set_height(&mut self, height: f32) {
-        let body = height - 2.0 * STRIP_HEIGHT;
+        let body = height - AROUND_ROWS;
         self.visible_rows = (body / ROW_HEIGHT).floor().max(1.0) as u64;
         self.top = self.top.min(self.top_limit());
     }
@@ -394,13 +398,13 @@ impl Fetch {
 #[cfg_attr(feature = "tasket", tasket_probe_macros::locate)]
 impl Viewer {
     pub fn view(&self) -> Element<'_, Message> {
+        let status = plain(self.status()).style(|theme: &iced::Theme| text::Style {
+            color: Some(theme::muted(theme)),
+        });
         let header = strip(
-            row![
-                plain(self.title.as_str()).width(Length::Fill),
-                plain(self.status()),
-            ]
-            .spacing(16)
-            .into(),
+            row![plain(self.title.as_str()).width(Length::Fill), status]
+                .spacing(16)
+                .into(),
         );
         let rows = column(self.rows().into_iter().map(|line| {
             container(plain(line).font(Font::MONOSPACE).size(TEXT_SIZE))
@@ -412,8 +416,9 @@ impl Viewer {
             container(rows)
                 .height(Length::Fill)
                 .width(Length::Fill)
-                .padding([0.0, 8.0])
-                .clip(true),
+                .padding([PAGE_PADDING, 12.0])
+                .clip(true)
+                .style(|theme| theme::side(theme, false)),
         )
         .on_scroll(|delta| {
             Message::Scrolled(match delta {
@@ -422,39 +427,36 @@ impl Viewer {
             })
         });
         let modes = Mode::ALL.iter().map(|(mode, label)| {
-            let style = if *mode == self.mode {
-                button::primary
-            } else {
-                button::secondary
-            };
             here(
                 key_button(label)
-                    .style(style)
+                    .style(theme::picked_button(*mode == self.mode))
                     .on_press(Message::Mode(*mode)),
             )
         });
         let close = here(
             key_button("Esc Close")
-                .style(button::secondary)
+                .style(theme::other_button)
                 .on_press(Message::Close),
         );
         let footer = strip(row(modes.chain([close])).spacing(6).into());
-        column![header, body, footer].into()
+        container(column![header, body, footer])
+            .padding([0.0, 8.0])
+            .style(theme::window)
+            .into()
     }
 }
 
 fn key_button<'a>(label: &'a str) -> button::Button<'a, Message> {
-    button(text(label).size(13)).padding([3.0, 12.0])
+    button(text(label).size(13)).padding([5.0, 12.0])
 }
 
 fn strip<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
     container(content)
         .height(STRIP_HEIGHT)
         .width(Length::Fill)
-        .padding([0.0, 8.0])
+        .padding([0.0, 4.0])
         .align_y(Vertical::Center)
         .clip(true)
-        .style(theme::strip)
         .into()
 }
 
@@ -536,7 +538,7 @@ mod tests {
     use super::*;
     use crate::testdir::TestDir;
 
-    const HEIGHT: f32 = 2.0 * STRIP_HEIGHT + 4.0 * ROW_HEIGHT;
+    const HEIGHT: f32 = AROUND_ROWS + 4.0 * ROW_HEIGHT;
 
     fn viewer(dir: &TestDir, content: &[u8]) -> Viewer {
         let path = dir.path().join("file");

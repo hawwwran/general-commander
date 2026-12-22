@@ -32,26 +32,28 @@ use crate::trust::Trust;
 use crate::ui::{here, plain};
 use crate::viewer::{self, Viewer};
 
-const BAR_HEIGHT: f32 = 36.0;
+const BAR_HEIGHT: f32 = 44.0;
+/// What is left free around the sides and between them.
+const MARGIN: f32 = 8.0;
 /// How often the progress of a job is drawn again.
 const TICK: Duration = Duration::from_millis(150);
 /// How often the copies of remote files in the editor are looked at for a save.
 const EDITS_TICK: Duration = Duration::from_secs(1);
 
 /// The bar under the panes: what its buttons say and the key each one stands for.
-const BAR: [(&str, Named); 6] = [
-    ("F3 View", Named::F3),
-    ("F4 Edit", Named::F4),
-    ("F5 Copy", Named::F5),
-    ("F6 Move", Named::F6),
-    ("F7 New folder", Named::F7),
-    ("F8 Delete", Named::F8),
+const BAR: [(&str, &str, Named); 6] = [
+    ("F3", "View", Named::F3),
+    ("F4", "Edit", Named::F4),
+    ("F5", "Copy", Named::F5),
+    ("F6", "Move", Named::F6),
+    ("F7", "New folder", Named::F7),
+    ("F8", "Delete", Named::F8),
 ];
 /// The buttons for the keys that go with Ctrl.
-const BAR_CTRL: [(&str, &str); 3] = [
-    ("Ctrl+F FTP", "f"),
-    ("Ctrl+D Disconnect", "d"),
-    ("Ctrl+T New tab", "t"),
+const BAR_CTRL: [(&str, &str, &str); 3] = [
+    ("Ctrl+F", "FTP", "f"),
+    ("Ctrl+D", "Disconnect", "d"),
+    ("Ctrl+T", "New tab", "t"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +100,8 @@ pub enum Message {
     /// A file saved in the editor is back in its folder on the server, or is not.
     Uploaded(String, Result<Location, String>),
     Tick,
+    /// Whether the desktop is set to light or to dark.
+    Mode(iced::theme::Mode),
     #[cfg(feature = "tasket")]
     Probe(tasket_probe::Message),
 }
@@ -171,6 +175,7 @@ pub struct App {
     active: Side,
     modal: Option<Modal>,
     window_height: f32,
+    dark: bool,
     connect_attempts: u64,
     /// The `.netrc` the logins are read from, each time a connection is asked for.
     netrc: Option<PathBuf>,
@@ -196,6 +201,7 @@ impl App {
             window::latest()
                 .and_then(window::size)
                 .map(Message::Resized),
+            iced::system::theme().map(Message::Mode),
         ]);
         (app, tasks)
     }
@@ -225,6 +231,7 @@ impl App {
             active: Side::Left,
             modal: None,
             window_height: 0.0,
+            dark: false,
             connect_attempts: 0,
             netrc: None,
             trust: Trust::nowhere(),
@@ -234,9 +241,18 @@ impl App {
         }
     }
 
+    pub fn theme(&self) -> iced::Theme {
+        if self.dark {
+            theme::dark()
+        } else {
+            theme::light()
+        }
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             event::listen_with(key_pressed),
+            iced::system::theme_changes().map(Message::Mode),
             // The size at boot can be asked for before the window exists, and not every
             // desktop sends a resize when it opens.
             window::open_events().map(Message::WindowOpened),
@@ -265,8 +281,9 @@ impl App {
             Message::WindowOpened(id) => window::size(id).map(Message::Resized),
             Message::Resized(size) => {
                 self.window_height = size.height;
-                for pane in &mut self.panes {
-                    pane.set_height(size.height - BAR_HEIGHT);
+                let side = Size::new((size.width - 3.0 * MARGIN) / 2.0, size.height - BAR_HEIGHT);
+                for tabs in &mut self.panes {
+                    tabs.set_size(side);
                 }
                 if let Some(Modal::Viewing(viewer)) = &mut self.modal {
                     viewer.set_height(size.height);
@@ -319,6 +336,10 @@ impl App {
             Message::EditsTick => Task::batch(self.edits.saved().into_iter().map(upload)),
             Message::Uploaded(name, uploaded) => self.uploaded(name, uploaded),
             Message::Tick => Task::none(),
+            Message::Mode(mode) => {
+                self.dark = mode == iced::theme::Mode::Dark;
+                Task::none()
+            }
             #[cfg(feature = "tasket")]
             Message::Probe(message) => self.probe.update(message).map(Message::Probe),
         }
@@ -931,9 +952,12 @@ impl App {
                 .map(move |message| Message::Pane(side, message))
         };
         let panes = row![pane(Side::Left), pane(Side::Right)]
-            .spacing(1)
+            .spacing(MARGIN)
             .height(Length::Fill);
-        let window = column![panes, bar()];
+        // The tabs and the bar bring the room above and under the sides themselves.
+        let window = container(column![panes, bar()])
+            .padding([0.0, MARGIN])
+            .style(theme::window);
         let over = match &self.modal {
             None => None,
             Some(Modal::Ask(dialog, _)) => Some(dialog.view().map(Message::Dialog)),
@@ -967,7 +991,8 @@ impl Working {
                     pane::grouped(state.bytes)
                 )),
                 button(text("Cancel"))
-                    .style(button::secondary)
+                    .padding([7.0, 14.0])
+                    .style(theme::other_button)
                     .on_press(Message::CancelJob),
             ]
             .spacing(12)
@@ -985,7 +1010,8 @@ impl Connecting {
                 text("Connecting").size(18),
                 plain(format!("{} at {}", account.user, account.host)),
                 button(text("Cancel"))
-                    .style(button::secondary)
+                    .padding([7.0, 14.0])
+                    .style(theme::other_button)
                     .on_press(Message::CancelConnect),
             ]
             .spacing(12)
@@ -1018,27 +1044,33 @@ fn upload(upload: Upload) -> Task<Message> {
 fn bar<'a>() -> Element<'a, Message> {
     let function_keys = BAR
         .iter()
-        .map(|(label, key)| (*label, Key::Named(*key), Modifiers::empty()));
-    let with_ctrl = BAR_CTRL
-        .iter()
-        .map(|(label, key)| (*label, Key::Character((*key).into()), Modifiers::CTRL));
+        .map(|(name, does, key)| (*name, *does, Key::Named(*key), Modifiers::empty()));
+    let with_ctrl = BAR_CTRL.iter().map(|(name, does, key)| {
+        let key = Key::Character((*key).into());
+        (*name, *does, key, Modifiers::CTRL)
+    });
     let buttons = row(function_keys
         .chain(with_ctrl)
-        .map(|(label, key, modifiers)| {
+        .map(|(name, does, key, modifiers)| {
+            let keycap = container(text(name).size(11))
+                .padding([1.0, 5.0])
+                .style(theme::keycap);
+            let label = row![keycap, text(does).size(13)]
+                .spacing(6)
+                .align_y(Vertical::Center);
             here(
-                button(text(label).size(13))
-                    .style(button::secondary)
-                    .padding([4.0, 12.0])
+                button(label)
+                    .style(theme::quiet_button)
+                    .padding([5.0, 8.0])
                     .on_press(Message::Key(key, modifiers)),
             )
         }))
-    .spacing(6);
+    .spacing(2);
     container(buttons)
         .height(BAR_HEIGHT)
         .width(Length::Fill)
-        .padding([0.0, 8.0])
         .align_y(Vertical::Center)
-        .style(theme::strip)
+        .clip(true)
         .into()
 }
 

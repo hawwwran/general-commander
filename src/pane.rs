@@ -20,13 +20,21 @@ use crate::fs::{self, Entry, Location};
 use crate::theme;
 use crate::ui::plain;
 
-const HEADER_HEIGHT: f32 = 28.0;
-const STRIP_HEIGHT: f32 = 24.0;
-const ROW_HEIGHT: f32 = 22.0;
-const SIZE_WIDTH: f32 = 120.0;
-const MODIFIED_WIDTH: f32 = 140.0;
-const SIDE_PADDING: [f32; 2] = [0.0, 8.0];
+const HEADER_HEIGHT: f32 = 36.0;
+const TITLES_HEIGHT: f32 = 24.0;
+const FOOTER_HEIGHT: f32 = 28.0;
+const DIVIDER: f32 = 1.0;
+const ROW_HEIGHT: f32 = 26.0;
+const SIZE_WIDTH: f32 = 110.0;
+const MODIFIED_WIDTH: f32 = 125.0;
+/// The rows stand in from the edge of the list, and their text in from their own.
+const LIST_PADDING: [f32; 2] = [0.0, 4.0];
+const ROW_PADDING: [f32; 2] = [0.0, 8.0];
+const SIDE_PADDING: [f32; 2] = [0.0, 12.0];
 const COLUMN_GAP: f32 = 12.0;
+const SMALL: f32 = 12.0;
+/// What a pane draws above and under its list.
+const AROUND_LIST: f32 = HEADER_HEIGHT + TITLES_HEIGHT + FOOTER_HEIGHT + 2.0 * DIVIDER;
 /// Rows a notch of the mouse wheel moves the list by.
 const WHEEL_ROWS: f32 = 3.0;
 
@@ -185,7 +193,7 @@ impl Pane {
 
     /// The height the pane has to draw in, which decides how many rows fit.
     pub fn set_height(&mut self, height: f32) {
-        let list = height - HEADER_HEIGHT - 2.0 * STRIP_HEIGHT;
+        let list = height - AROUND_LIST;
         self.visible_rows = (list / ROW_HEIGHT).floor().max(1.0) as usize;
         self.keep_cursor_visible();
     }
@@ -406,22 +414,29 @@ impl Pane {
     pub fn view(&self, active: bool) -> Element<'_, Message> {
         let caution = self.location.backend.caution().unwrap_or_default();
         let title = row![
-            plain(self.location.title()).width(Length::Fill),
+            plain(self.location.title())
+                .width(Length::Fill)
+                .style(move |theme: &Theme| text::Style {
+                    color: (!active).then(|| theme::muted(theme)),
+                }),
             plain(caution)
+                .size(SMALL)
+                .style(|theme: &Theme| text::Style {
+                    color: Some(theme::failure(theme)),
+                }),
         ]
-        .spacing(COLUMN_GAP);
-        let header = container(title)
-            .height(HEADER_HEIGHT)
-            .width(Length::Fill)
-            .padding(SIDE_PADDING)
-            .align_y(Vertical::Center)
-            .clip(true)
-            .style(move |theme| theme::header(theme, active));
-        let titles = strip(
+        .spacing(COLUMN_GAP)
+        .align_y(Vertical::Center);
+        let header = band(HEADER_HEIGHT, title.into());
+        let column_title = |title| plain(title).size(SMALL).style(quiet);
+        let titles = band(
+            TITLES_HEIGHT,
             row![
-                plain("Name").width(Length::Fill),
-                plain("Size").width(SIZE_WIDTH).align_x(Horizontal::Right),
-                plain("Modified").width(MODIFIED_WIDTH),
+                column_title("Name").width(Length::Fill),
+                column_title("Size")
+                    .width(SIZE_WIDTH)
+                    .align_x(Horizontal::Right),
+                column_title("Modified").width(MODIFIED_WIDTH),
             ]
             .spacing(COLUMN_GAP)
             .into(),
@@ -432,6 +447,7 @@ impl Pane {
             container(rows)
                 .height(Length::Fill)
                 .width(Length::Fill)
+                .padding(LIST_PADDING)
                 .clip(true),
         )
         .on_scroll(|delta| {
@@ -440,51 +456,67 @@ impl Pane {
                 ScrollDelta::Pixels { y, .. } => y / ROW_HEIGHT,
             })
         });
-        let footer = strip(match &self.notice {
-            Some(notice) => {
-                let failed = notice.failed;
-                plain(notice.text.as_str())
-                    .style(move |theme: &Theme| text::Style {
-                        color: failed.then(|| theme::failure(theme)),
-                    })
-                    .into()
-            }
-            None => plain(self.summary()).into(),
-        });
-        column![header, titles, list, footer].into()
+        let footer = band(
+            FOOTER_HEIGHT,
+            match &self.notice {
+                Some(notice) => {
+                    let failed = notice.failed;
+                    plain(notice.text.as_str())
+                        .size(SMALL)
+                        .style(move |theme: &Theme| text::Style {
+                            color: failed.then(|| theme::failure(theme)),
+                        })
+                        .into()
+                }
+                None => plain(self.summary()).size(SMALL).style(quiet).into(),
+            },
+        );
+        column![header, titles, divider(), list, divider(), footer].into()
     }
 
     fn row(&self, index: usize, active: bool) -> Element<'_, Message> {
-        let (name, size, modified, selected) = match self.entry_at(index) {
-            None => ("..".to_owned(), "<DIR>".to_owned(), String::new(), false),
+        let (name, size, modified, is_dir, selected) = match self.entry_at(index) {
+            None => ("..".to_owned(), String::new(), String::new(), true, false),
             Some(entry) => (
                 entry.name.to_string_lossy().into_owned(),
                 if entry.is_dir {
-                    "<DIR>".to_owned()
+                    "Folder".to_owned()
                 } else {
                     grouped(entry.size)
                 },
                 entry.modified.map(stamp).unwrap_or_default(),
+                entry.is_dir,
                 self.selected.contains(&entry.name),
             ),
         };
-        let cell = move |content: String| {
+        let name = plain(name).style(move |theme: &Theme| text::Style {
+            color: match (selected, is_dir) {
+                (true, _) => Some(theme::selected(theme)),
+                (false, true) => Some(theme::folder(theme)),
+                (false, false) => None,
+            },
+        });
+        let detail = move |content: String| {
             plain(content).style(move |theme: &Theme| text::Style {
-                color: selected.then(|| theme::selected(theme)),
+                color: Some(if selected {
+                    theme::selected(theme)
+                } else {
+                    theme::muted(theme)
+                }),
             })
         };
         let cursor = index == self.cursor;
         let line = row![
-            cell(name).width(Length::Fill),
-            cell(size).width(SIZE_WIDTH).align_x(Horizontal::Right),
-            cell(modified).width(MODIFIED_WIDTH),
+            name.width(Length::Fill),
+            detail(size).width(SIZE_WIDTH).align_x(Horizontal::Right),
+            detail(modified).width(MODIFIED_WIDTH),
         ]
         .spacing(COLUMN_GAP);
         mouse_area(
             container(line)
                 .height(ROW_HEIGHT)
                 .width(Length::Fill)
-                .padding(SIDE_PADDING)
+                .padding(ROW_PADDING)
                 .align_y(Vertical::Center)
                 .clip(true)
                 .style(move |theme| theme::row(theme, cursor, active)),
@@ -495,14 +527,28 @@ impl Pane {
     }
 }
 
-fn strip<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
+fn quiet(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(theme::muted(theme)),
+    }
+}
+
+/// A line of the pane above or under the list.
+fn band<'a>(height: f32, content: Element<'a, Message>) -> Element<'a, Message> {
     container(content)
-        .height(STRIP_HEIGHT)
+        .height(height)
         .width(Length::Fill)
         .padding(SIDE_PADDING)
         .align_y(Vertical::Center)
         .clip(true)
-        .style(theme::strip)
+        .into()
+}
+
+fn divider<'a>() -> Element<'a, Message> {
+    container(text(""))
+        .height(DIVIDER)
+        .width(Length::Fill)
+        .style(theme::divider)
         .into()
 }
 
@@ -528,6 +574,10 @@ fn stamp(time: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn height_for_rows(rows: f32) -> f32 {
+        AROUND_LIST + rows * ROW_HEIGHT
+    }
 
     fn entry(name: &str, is_dir: bool) -> Entry {
         Entry {
@@ -595,7 +645,7 @@ mod tests {
     #[test]
     fn the_cursor_stays_in_the_list_and_in_view() {
         let mut pane = pane_with_files(20);
-        pane.set_height(HEADER_HEIGHT + 2.0 * STRIP_HEIGHT + 5.0 * ROW_HEIGHT);
+        pane.set_height(height_for_rows(5.0));
         assert_eq!(pane.visible_rows, 5);
 
         pane.update(Message::Move(Motion::Up));
@@ -615,7 +665,7 @@ mod tests {
     #[test]
     fn scrolling_moves_the_view_within_the_list() {
         let mut pane = pane_with_files(20);
-        pane.set_height(HEADER_HEIGHT + 2.0 * STRIP_HEIGHT + 5.0 * ROW_HEIGHT);
+        pane.set_height(height_for_rows(5.0));
         pane.update(Message::Scrolled(-3.0));
         assert_eq!((pane.cursor, pane.top), (0, 3));
         pane.update(Message::Scrolled(-0.6));

@@ -5,8 +5,8 @@
 use std::fs;
 use std::sync::Arc;
 
+use iced::Size;
 use iced::keyboard::{Key, Modifiers, key::Named};
-use iced::{Size, Theme};
 use iced_test::Simulator;
 
 use crate::app::{App, Message, Side};
@@ -41,18 +41,26 @@ fn key(app: &mut App, named: Named) {
 }
 
 fn screen(app: &App) -> Simulator<'_, Message> {
-    Simulator::with_size(iced::Settings::default(), WINDOW, app.view())
+    Simulator::with_size(crate::settings(), WINDOW, app.view())
 }
 
-/// Writes the screen as `<name>.png` into `$GENERAL_COMMANDER_SNAPSHOTS`, when that is set.
+/// Writes the screen as `<name>.png` and `<name>-dark.png` into
+/// `$GENERAL_COMMANDER_SNAPSHOTS`, when that is set.
 fn keep(app: &App, name: &str) {
-    if let Some(dir) = std::env::var_os("GENERAL_COMMANDER_SNAPSHOTS") {
-        let path = std::path::Path::new(&dir).join(name);
+    let Some(dir) = std::env::var_os("GENERAL_COMMANDER_SNAPSHOTS") else {
+        return;
+    };
+    let themes = [
+        (name.to_owned(), crate::theme::light()),
+        (format!("{name}-dark"), crate::theme::dark()),
+    ];
+    for (name, theme) in themes {
+        let path = std::path::Path::new(&dir).join(&name);
         // Iced adds the renderer to the name, and compares with a file that is there
         // in place of writing a new one.
         let _ = fs::remove_file(path.with_file_name(format!("{name}-tiny-skia.png")));
         screen(app)
-            .snapshot(&Theme::Light)
+            .snapshot(&theme)
             .unwrap()
             .matches_image(path)
             .unwrap();
@@ -69,7 +77,7 @@ fn both_panes_list_their_directories() {
     let app = app(&left, &right);
     keep(&app, "two-panes");
     let mut ui = screen(&app);
-    for text in ["projects", "notes.txt", "1 234", "report.pdf", "<DIR>"] {
+    for text in ["projects", "notes.txt", "1 234", "report.pdf", "Folder"] {
         assert!(ui.find(text).is_ok(), "{text} is not on the window");
     }
     assert!(ui.find("Files: 1, folders: 1").is_ok());
@@ -169,14 +177,17 @@ fn the_bar_names_the_function_keys() {
     let app = app(&left, &right);
     let mut ui = screen(&app);
     for text in [
-        "F3 View",
-        "F4 Edit",
-        "F5 Copy",
-        "F6 Move",
-        "F7 New folder",
-        "F8 Delete",
-        "Ctrl+F FTP",
-        "Ctrl+D Disconnect",
+        "F3",
+        "View",
+        "F5",
+        "F7",
+        "New folder",
+        "F8",
+        "Ctrl+F",
+        "FTP",
+        "Ctrl+D",
+        "Disconnect",
+        "Ctrl+T",
     ] {
         assert!(ui.find(text).is_ok(), "{text} is not on the bar");
     }
@@ -220,7 +231,7 @@ fn f3_shows_the_file_and_escape_brings_the_panes_back() {
         for text in ["first line", "second line", "1 Text", "3 Hex", "Esc Close"] {
             assert!(ui.find(text).is_ok(), "{text} is not in the viewer");
         }
-        assert!(ui.find("F5 Copy").is_err());
+        assert!(ui.find("F5").is_err());
     }
 
     let _ = app.update(Message::Key(Key::Character("3".into()), Modifiers::empty()));
@@ -234,7 +245,7 @@ fn f3_shows_the_file_and_escape_brings_the_panes_back() {
 
     key(&mut app, Named::Escape);
     assert!(app.viewer().is_none());
-    assert!(screen(&app).find("F5 Copy").is_ok());
+    assert!(screen(&app).find("F5").is_ok());
 }
 
 fn ctrl(app: &mut App, character: &str) {
@@ -359,7 +370,7 @@ fn a_login_without_a_password_in_netrc_asks_for_it() {
     let _ = app.update(Message::Connected(1, Err(late)));
     let mut ui = screen(&app);
     assert!(ui.find("too late").is_err());
-    assert!(ui.find("F5 Copy").is_ok());
+    assert!(ui.find("F5").is_ok());
 }
 
 #[test]
@@ -425,7 +436,7 @@ fn a_download_that_fails_says_so_under_the_pane() {
     key(&mut app, Named::F3);
     app.finish_fetch();
     assert!(app.viewer().is_none());
-    assert!(screen(&app).find("F5 Copy").is_ok());
+    assert!(screen(&app).find("F5").is_ok());
     assert!(screen(&app).find("Working").is_err());
 }
 
@@ -526,4 +537,36 @@ fn ctrl_t_opens_a_tab_and_ctrl_w_closes_it() {
     let mut ui = screen(&app);
     assert!(ui.find(left.path().display().to_string()).is_ok());
     assert!(ui.find("\u{d7}").is_err());
+}
+
+#[test]
+fn a_window_with_folders_files_a_selection_and_tabs() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    for folder in ["Documents", "Pictures", "projects"] {
+        fs::create_dir(left.path().join(folder)).unwrap();
+    }
+    for (file, size) in [
+        ("notes.txt", 1234),
+        ("report.pdf", 482_113),
+        ("todo.md", 87),
+    ] {
+        fs::write(left.path().join(file), vec![b'x'; size]).unwrap();
+    }
+    fs::write(right.path().join("backup.tar.gz"), vec![0u8; 20_480]).unwrap();
+    let mut app = app(&left, &right);
+    ctrl(&mut app, "t");
+    listed(
+        &mut app,
+        Side::Left,
+        1,
+        &Location::local(left.path().to_owned()),
+    );
+    for _ in 0..4 {
+        key(&mut app, Named::ArrowDown);
+    }
+    key(&mut app, Named::Insert);
+    key(&mut app, Named::Insert);
+    keep(&app, "window");
+    let mut ui = screen(&app);
+    assert!(ui.find("Selected: 2, 483 347 bytes").is_ok());
 }

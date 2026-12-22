@@ -1,77 +1,293 @@
-//! The colours of the panes, taken from Iced's theme so that they follow the desktop's
-//! light or dark setting.
+//! The look of the app: one small set of colours, light and dark, and what each part
+//! of the window makes of them.
+//!
+//! The views name parts (`side`, `row`, `keycap`), never colours, so that the look can
+//! change here alone.
 
-use iced::widget::{button, container};
-use iced::{Border, Color, Theme};
+use std::sync::LazyLock;
 
-/// The path above a pane; the active pane's stands out.
-pub fn header(theme: &Theme, active: bool) -> container::Style {
-    let palette = theme.extended_palette();
-    let pair = if active {
-        palette.primary.base
+use iced::theme::Palette;
+use iced::widget::{button, container, text_input};
+use iced::{Border, Color, Shadow, Theme, Vector, color};
+
+struct Colors {
+    /// What the sides, the tabs and the bar lie on.
+    window: Color,
+    /// A side, a dialog.
+    surface: Color,
+    line: Color,
+    text: Color,
+    muted: Color,
+    accent: Color,
+    on_accent: Color,
+    /// The cursor's row on the side the keys go to.
+    tint: Color,
+    /// The cursor's row on the other side, and what the pointer is over.
+    idle: Color,
+    folder: Color,
+    /// The names that are selected.
+    marked: Color,
+    danger: Color,
+}
+
+const LIGHT: Colors = Colors {
+    window: color!(0xF1F2F5),
+    surface: color!(0xFFFFFF),
+    line: color!(0xE2E4E9),
+    text: color!(0x1F2328),
+    muted: color!(0x6B7280),
+    accent: color!(0x3D6DE0),
+    on_accent: color!(0xFFFFFF),
+    tint: color!(0xDDE7FC),
+    idle: color!(0xEBEDF1),
+    folder: color!(0x234FB8),
+    marked: color!(0xC2410C),
+    danger: color!(0xC62828),
+};
+
+const DARK: Colors = Colors {
+    window: color!(0x15171C),
+    surface: color!(0x1E2128),
+    line: color!(0x30343E),
+    text: color!(0xE4E6EB),
+    muted: color!(0x949BA7),
+    accent: color!(0x78A0FF),
+    on_accent: color!(0x10131A),
+    tint: color!(0x2B3B68),
+    idle: color!(0x2A2E38),
+    folder: color!(0xA9C1FF),
+    marked: color!(0xFF9466),
+    danger: color!(0xFF6B6B),
+};
+
+static LIGHT_THEME: LazyLock<Theme> = LazyLock::new(|| theme("General Commander", &LIGHT));
+static DARK_THEME: LazyLock<Theme> = LazyLock::new(|| theme("General Commander Dark", &DARK));
+
+pub fn light() -> Theme {
+    LIGHT_THEME.clone()
+}
+
+pub fn dark() -> Theme {
+    DARK_THEME.clone()
+}
+
+/// For Iced's own widgets, which know nothing of the parts below.
+fn theme(name: &'static str, colors: &Colors) -> Theme {
+    Theme::custom(
+        name,
+        Palette {
+            background: colors.surface,
+            text: colors.text,
+            primary: colors.accent,
+            success: colors.accent,
+            warning: colors.marked,
+            danger: colors.danger,
+        },
+    )
+}
+
+fn colors(theme: &Theme) -> &'static Colors {
+    if theme.extended_palette().is_dark {
+        &DARK
     } else {
-        palette.background.strong
+        &LIGHT
+    }
+}
+
+fn filled(background: Color, text: Color) -> container::Style {
+    container::Style {
+        background: Some(background.into()),
+        text_color: Some(text),
+        ..container::Style::default()
+    }
+}
+
+fn rounded(radius: f32) -> Border {
+    Border {
+        radius: radius.into(),
+        ..Border::default()
+    }
+}
+
+/// What everything lies on. The viewer's title and keys stand on it too.
+pub fn window(theme: &Theme) -> container::Style {
+    let colors = colors(theme);
+    filled(colors.window, colors.text)
+}
+
+/// A side of the window, or the page of the viewer. The side the keys go to is framed
+/// in the accent.
+pub fn side(theme: &Theme, active: bool) -> container::Style {
+    let colors = colors(theme);
+    container::Style {
+        border: Border {
+            color: if active { colors.accent } else { colors.line },
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..filled(colors.surface, colors.text)
+    }
+}
+
+/// A line between the parts of a side.
+pub fn divider(theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(colors(theme).line.into()),
+        ..container::Style::default()
+    }
+}
+
+/// A row of the list. The cursor is tinted on the side the keys go to and grey on the
+/// other, so that it is clear which side that is.
+pub fn row(theme: &Theme, cursor: bool, active: bool) -> container::Style {
+    let colors = colors(theme);
+    let background = match (cursor, active) {
+        (false, _) => return container::Style::default(),
+        (true, true) => colors.tint,
+        (true, false) => colors.idle,
     };
     container::Style {
-        background: Some(pair.color.into()),
-        text_color: Some(pair.text),
+        background: Some(background.into()),
+        border: rounded(6.0),
         ..container::Style::default()
     }
 }
 
-/// The column titles and the line under the list.
-pub fn strip(theme: &Theme) -> container::Style {
-    let pair = theme.extended_palette().background.weak;
+/// A tab. The one shown is a piece of the side under it.
+pub fn tab(theme: &Theme, status: button::Status, shown: bool, active: bool) -> button::Style {
+    let colors = colors(theme);
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let (background, text, line) = match (shown, hovered) {
+        (true, _) if active => (Some(colors.surface), colors.text, colors.accent),
+        (true, _) => (Some(colors.surface), colors.text, colors.line),
+        (false, true) => (Some(colors.idle), colors.text, Color::TRANSPARENT),
+        (false, false) => (None, colors.muted, Color::TRANSPARENT),
+    };
+    button::Style {
+        background: background.map(Into::into),
+        text_color: text,
+        border: Border {
+            color: line,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// A button that is only its label until the pointer is on it.
+pub fn quiet_button(theme: &Theme, status: button::Status) -> button::Style {
+    let colors = colors(theme);
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: hovered.then(|| colors.idle.into()),
+        text_color: if hovered { colors.text } else { colors.muted },
+        border: rounded(6.0),
+        ..button::Style::default()
+    }
+}
+
+/// The button Enter stands for.
+pub fn main_button(theme: &Theme, status: button::Status) -> button::Style {
+    let colors = colors(theme);
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let background = if hovered {
+        mix(colors.accent, colors.text, 0.15)
+    } else {
+        colors.accent
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color: colors.on_accent,
+        border: rounded(8.0),
+        ..button::Style::default()
+    }
+}
+
+pub fn other_button(theme: &Theme, status: button::Status) -> button::Style {
+    let colors = colors(theme);
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(if hovered { colors.line } else { colors.idle }.into()),
+        text_color: colors.text,
+        border: rounded(8.0),
+        ..button::Style::default()
+    }
+}
+
+/// `main_button` for the one of a group that is picked, `other_button` for the rest.
+pub fn picked_button(picked: bool) -> fn(&Theme, button::Status) -> button::Style {
+    if picked { main_button } else { other_button }
+}
+
+/// A line of a list to pick from.
+pub fn choice(theme: &Theme, status: button::Status, picked: bool) -> button::Style {
+    let colors = colors(theme);
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let background = match (picked, hovered) {
+        (true, _) => Some(colors.tint),
+        (false, true) => Some(colors.idle),
+        (false, false) => None,
+    };
+    button::Style {
+        background: background.map(Into::into),
+        text_color: colors.text,
+        border: rounded(6.0),
+        ..button::Style::default()
+    }
+}
+
+/// The name of a key, next to what the key does.
+pub fn keycap(theme: &Theme) -> container::Style {
+    let colors = colors(theme);
     container::Style {
-        background: Some(pair.color.into()),
-        text_color: Some(pair.text),
-        ..container::Style::default()
+        border: Border {
+            color: colors.line,
+            width: 1.0,
+            radius: 5.0.into(),
+        },
+        ..filled(colors.surface, colors.muted)
     }
 }
 
-/// A row of the list. The cursor is filled in the active pane and only framed in the
-/// other, so that it is clear which pane the keys go to.
-pub fn row(theme: &Theme, cursor: bool, active: bool) -> container::Style {
-    let palette = theme.extended_palette();
-    match (cursor, active) {
-        (false, _) => container::Style::default(),
-        (true, true) => container::Style {
-            background: Some(palette.primary.weak.color.into()),
-            text_color: Some(palette.primary.weak.text),
-            ..container::Style::default()
-        },
-        (true, false) => container::Style {
-            border: Border {
-                color: palette.background.strong.color,
-                width: 1.0,
-                ..Border::default()
-            },
-            ..container::Style::default()
-        },
-    }
+pub fn field(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let mut style = text_input::default(theme, status);
+    style.border.radius = 8.0.into();
+    style
 }
 
 /// The box of a dialog.
 pub fn card(theme: &Theme) -> container::Style {
-    let palette = theme.extended_palette();
+    let colors = colors(theme);
     container::Style {
-        background: Some(palette.background.base.color.into()),
-        text_color: Some(palette.background.base.text),
         border: Border {
-            color: palette.background.strong.color,
+            color: colors.line,
             width: 1.0,
-            radius: 8.0.into(),
+            radius: 12.0.into(),
         },
-        ..container::Style::default()
+        shadow: Shadow {
+            color: Color {
+                a: 0.25,
+                ..Color::BLACK
+            },
+            offset: Vector::new(0.0, 8.0),
+            blur_radius: 28.0,
+        },
+        ..filled(colors.surface, colors.text)
     }
 }
 
 /// What lies over the window while a dialog is up.
-pub fn dim(_theme: &Theme) -> container::Style {
+pub fn dim(theme: &Theme) -> container::Style {
+    let alpha = if theme.extended_palette().is_dark {
+        0.5
+    } else {
+        0.3
+    };
     container::Style {
         background: Some(
             Color {
-                a: 0.35,
+                a: alpha,
                 ..Color::BLACK
             }
             .into(),
@@ -80,62 +296,32 @@ pub fn dim(_theme: &Theme) -> container::Style {
     }
 }
 
+/// Text that says less than what is next to it: sizes, dates, titles of columns.
+pub fn muted(theme: &Theme) -> Color {
+    colors(theme).muted
+}
+
+pub fn folder(theme: &Theme) -> Color {
+    colors(theme).folder
+}
+
 /// The text of a selected row.
 pub fn selected(theme: &Theme) -> Color {
-    theme.extended_palette().danger.base.color
+    colors(theme).marked
 }
 
-/// The text of a notice that something failed.
+/// The text of a notice that something failed, or that something is not as safe as
+/// it could be.
 pub fn failure(theme: &Theme) -> Color {
-    theme.extended_palette().danger.strong.color
+    colors(theme).danger
 }
 
-/// The strip the tabs of a side stand on.
-pub fn tab_bar(theme: &Theme) -> container::Style {
-    let pair = theme.extended_palette().background.weak;
-    container::Style {
-        background: Some(pair.color.into()),
-        text_color: Some(pair.text),
-        ..container::Style::default()
-    }
-}
-
-/// A tab. The one shown joins the pane under it, and is tinted on the side the keys
-/// go to.
-pub fn tab(theme: &Theme, status: button::Status, shown: bool, active: bool) -> button::Style {
-    let palette = theme.extended_palette();
-    let pair = match (shown, active, status) {
-        (true, true, _) => palette.primary.base,
-        (true, false, _) => palette.background.strong,
-        (false, _, button::Status::Hovered | button::Status::Pressed) => palette.background.strong,
-        (false, ..) => palette.background.weak,
-    };
-    button::Style {
-        background: Some(pair.color.into()),
-        text_color: pair.text,
-        border: Border {
-            radius: iced::border::top(6.0),
-            ..Border::default()
-        },
-        ..button::Style::default()
-    }
-}
-
-/// A button that is only its sign until the pointer is on it.
-pub fn quiet_button(theme: &Theme, status: button::Status) -> button::Style {
-    let palette = theme.extended_palette();
-    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-    button::Style {
-        background: hovered.then(|| palette.background.strongest.color.into()),
-        text_color: if hovered {
-            palette.background.strongest.text
-        } else {
-            palette.background.weak.text
-        },
-        border: Border {
-            radius: 4.0.into(),
-            ..Border::default()
-        },
-        ..button::Style::default()
+fn mix(from: Color, to: Color, share: f32) -> Color {
+    let blend = |from: f32, to: f32| from + (to - from) * share;
+    Color {
+        r: blend(from.r, to.r),
+        g: blend(from.g, to.g),
+        b: blend(from.b, to.b),
+        a: from.a,
     }
 }

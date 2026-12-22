@@ -8,15 +8,22 @@ use std::path::PathBuf;
 
 use iced::alignment::Vertical;
 use iced::widget::{button, column, container, row, text};
-use iced::{Element, Length, Task};
+use iced::{Element, Length, Size, Task};
 
 use crate::fs::Location;
 use crate::pane::{self, Pane};
 use crate::theme;
 use crate::ui::{here, plain};
 
-const BAR_HEIGHT: f32 = 32.0;
+const BAR_HEIGHT: f32 = 36.0;
+/// The widest and the narrowest a tab gets; between them the tabs share the side.
 const TAB_WIDTH: f32 = 180.0;
+const TAB_WIDTH_LEAST: f32 = 44.0;
+const TAB_GAP: f32 = 4.0;
+/// The room the button for a new tab takes.
+const ADD_WIDTH: f32 = 30.0;
+/// The frame around the pane.
+const FRAME: f32 = 1.0;
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -52,7 +59,7 @@ pub struct Tabs {
     tabs: Vec<Tab>,
     shown: usize,
     ids: u64,
-    height: f32,
+    size: Size,
 }
 
 struct Tab {
@@ -70,7 +77,7 @@ impl Tabs {
             tabs: Vec::new(),
             shown: 0,
             ids: 0,
-            height: 0.0,
+            size: Size::ZERO,
         };
         let task = tabs.insert(0, location, None);
         (tabs, task)
@@ -155,12 +162,19 @@ impl Tabs {
         from_pane(tab.id, tab.pane.open(back))
     }
 
-    /// The height the side has to draw in.
-    pub fn set_height(&mut self, height: f32) {
-        self.height = height;
+    /// The room the side has to draw in.
+    pub fn set_size(&mut self, size: Size) {
+        self.size = size;
         for tab in &mut self.tabs {
-            tab.pane.set_height(height - BAR_HEIGHT);
+            tab.pane.set_height(size.height - BAR_HEIGHT - 2.0 * FRAME);
         }
+    }
+
+    /// A tab that fills its share of a row cannot be told how wide to be at most, so
+    /// the width is worked out here.
+    fn tab_width(&self) -> f32 {
+        let share = (self.size.width - ADD_WIDTH) / self.tabs.len() as f32 - TAB_GAP;
+        share.clamp(TAB_WIDTH_LEAST, TAB_WIDTH)
     }
 
     fn insert(
@@ -172,7 +186,7 @@ impl Tabs {
         self.ids += 1;
         let id = self.ids;
         let (mut pane, task) = Pane::new(location);
-        pane.set_height(self.height - BAR_HEIGHT);
+        pane.set_height(self.size.height - BAR_HEIGHT - 2.0 * FRAME);
         self.tabs.insert(
             index,
             Tab {
@@ -233,46 +247,54 @@ impl Tabs {
             .map(|(index, tab)| self.tab(index, tab, active));
         let add = here(
             button(text("+").size(16))
-                .padding([2.0, 10.0])
+                .padding([2.0, 9.0])
                 .style(theme::quiet_button)
                 .on_press(Message::Added),
         );
-        let bar = container(row(tabs).push(add).spacing(2).align_y(Vertical::Bottom))
-            .height(BAR_HEIGHT)
-            .width(Length::Fill)
-            .padding([0.0, 6.0])
-            .align_y(Vertical::Bottom)
-            .clip(true)
-            .style(theme::tab_bar);
+        let bar = container(
+            row(tabs)
+                .push(add)
+                .spacing(TAB_GAP)
+                .align_y(Vertical::Center),
+        )
+        .height(BAR_HEIGHT)
+        .width(Length::Fill)
+        .align_y(Vertical::Center)
+        .clip(true);
         let tab = &self.tabs[self.shown];
         let id = tab.id;
         let pane = tab
             .pane
             .view(active)
             .map(move |message| Message::Pane(id, message));
-        column![bar, pane].into()
+        let framed = container(pane)
+            .padding(FRAME)
+            .style(move |theme| theme::side(theme, active));
+        column![bar, framed].into()
     }
 
     fn tab(&self, index: usize, tab: &Tab, active: bool) -> Element<'_, Message> {
         let shown = index == self.shown;
         let name = plain(caption(tab.pane.location())).size(13);
+        // The same height with the cross and without it.
+        let name = container(name).height(18).align_y(Vertical::Center);
         let mut label = row![container(name).width(Length::Fill).clip(true)]
             .spacing(6)
             .align_y(Vertical::Center);
         if self.tabs.len() > 1 {
             label = label.push(here(
                 button(text("\u{d7}").size(14))
-                    .padding([0.0, 4.0])
+                    .padding([0.0, 5.0])
                     .style(theme::quiet_button)
                     .on_press(Message::Closed(index)),
             ));
         }
         let tab = button(label)
             .width(Length::Fill)
-            .padding([5.0, 10.0])
+            .padding([4.0, 10.0])
             .style(move |theme, status| theme::tab(theme, status, shown, active))
             .on_press(Message::Chosen(index));
-        container(here(tab)).max_width(TAB_WIDTH).into()
+        container(here(tab)).width(self.tab_width()).into()
     }
 }
 

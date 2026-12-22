@@ -177,7 +177,7 @@ impl Dialog {
 #[cfg_attr(feature = "tasket", tasket_probe_macros::locate)]
 impl Dialog {
     pub fn view(&self) -> Element<'_, Message> {
-        let mut body = column![text(self.title.as_str()).size(18)].spacing(10);
+        let mut body = column![text(self.title.as_str()).size(18)].spacing(12);
         for line in &self.lines {
             body = body.push(here(text(line.as_str())));
         }
@@ -186,6 +186,8 @@ impl Dialog {
                 text_input("", value)
                     .id(INPUT)
                     .secure(self.secret)
+                    .padding(8)
+                    .style(theme::field)
                     .on_input(Message::Typed)
                     .on_submit(Message::Submitted),
             ));
@@ -193,35 +195,27 @@ impl Dialog {
         let listed = self.listed();
         if !listed.is_empty() {
             let choices = listed.into_iter().enumerate().map(|(index, choice)| {
-                let style = if self.picked == Some(index) {
-                    button::primary
-                } else {
-                    button::text
-                };
+                let picked = self.picked == Some(index);
                 here(
                     button(plain(choice))
                         .width(Length::Fill)
-                        .padding([3.0, 8.0])
-                        .style(style)
+                        .padding([4.0, 8.0])
+                        .style(move |theme, status| theme::choice(theme, status, picked))
                         .on_press(Message::Picked(index)),
                 )
             });
             body = body.push(column(choices));
         }
         let buttons = row(self.buttons.iter().enumerate().map(|(index, label)| {
-            let style = if index == self.focus {
-                button::primary
-            } else {
-                button::secondary
-            };
             here(
                 button(text(*label))
-                    .style(style)
+                    .padding([7.0, 14.0])
+                    .style(theme::picked_button(index == self.focus))
                     .on_press(Message::Pressed(index)),
             )
         }))
         .spacing(8);
-        card(column![body, buttons].spacing(18).into())
+        card(column![body, buttons].spacing(20).into())
     }
 }
 
@@ -229,7 +223,7 @@ impl Dialog {
 pub fn card<'a, Message: 'a>(content: Element<'a, Message>) -> Element<'a, Message> {
     container(content)
         .width(Length::Fixed(WIDTH))
-        .padding(20)
+        .padding(24)
         .style(theme::card)
         .into()
 }
