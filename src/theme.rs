@@ -15,6 +15,9 @@ struct Colors {
     window: Color,
     /// A side, a dialog.
     surface: Color,
+    /// The side the keys go to. In the dark a shadow hardly shows, and what is nearer
+    /// is told by being lighter.
+    lifted: Color,
     line: Color,
     text: Color,
     muted: Color,
@@ -33,6 +36,7 @@ struct Colors {
 const LIGHT: Colors = Colors {
     window: color!(0xF1F2F5),
     surface: color!(0xFFFFFF),
+    lifted: color!(0xFFFFFF),
     line: color!(0xE2E4E9),
     text: color!(0x1F2328),
     muted: color!(0x6B7280),
@@ -48,6 +52,7 @@ const LIGHT: Colors = Colors {
 const DARK: Colors = Colors {
     window: color!(0x15171C),
     surface: color!(0x1E2128),
+    lifted: color!(0x272B36),
     line: color!(0x30343E),
     text: color!(0xE4E6EB),
     muted: color!(0x949BA7),
@@ -115,17 +120,46 @@ pub fn window(theme: &Theme) -> container::Style {
     filled(colors.window, colors.text)
 }
 
-/// A side of the window, or the page of the viewer. The side the keys go to is framed
-/// in the accent.
+/// A side of the window, or the page of the viewer. The side the keys go to is raised
+/// off the window; a frame in the accent would read as a field being typed into.
 pub fn side(theme: &Theme, active: bool) -> container::Style {
     let colors = colors(theme);
     container::Style {
         border: Border {
-            color: if active { colors.accent } else { colors.line },
+            color: colors.line,
             width: 1.0,
             radius: 10.0.into(),
         },
-        ..filled(colors.surface, colors.text)
+        shadow: if active {
+            raised(theme, 5.0, 18.0)
+        } else {
+            Shadow::default()
+        },
+        ..filled(
+            if active {
+                colors.lifted
+            } else {
+                colors.surface
+            },
+            colors.text,
+        )
+    }
+}
+
+/// The shadow of what stands above the window. A dark window needs more of it to show.
+fn raised(theme: &Theme, drop: f32, blur: f32) -> Shadow {
+    let alpha = if theme.extended_palette().is_dark {
+        0.6
+    } else {
+        0.22
+    };
+    Shadow {
+        color: Color {
+            a: alpha,
+            ..Color::BLACK
+        },
+        offset: Vector::new(0.0, drop),
+        blur_radius: blur,
     }
 }
 
@@ -153,12 +187,12 @@ pub fn row(theme: &Theme, cursor: bool, active: bool) -> container::Style {
     }
 }
 
-/// A tab. The one shown is a piece of the side under it.
+/// A tab. The one shown is a piece of the side under it, and raised with it.
 pub fn tab(theme: &Theme, status: button::Status, shown: bool, active: bool) -> button::Style {
     let colors = colors(theme);
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     let (background, text, line) = match (shown, hovered) {
-        (true, _) if active => (Some(colors.surface), colors.text, colors.accent),
+        (true, _) if active => (Some(colors.lifted), colors.text, colors.line),
         (true, _) => (Some(colors.surface), colors.text, colors.line),
         (false, true) => (Some(colors.idle), colors.text, Color::TRANSPARENT),
         (false, false) => (None, colors.muted, Color::TRANSPARENT),
@@ -170,6 +204,11 @@ pub fn tab(theme: &Theme, status: button::Status, shown: bool, active: bool) -> 
             color: line,
             width: 1.0,
             radius: 8.0.into(),
+        },
+        shadow: if shown && active {
+            raised(theme, 2.0, 8.0)
+        } else {
+            Shadow::default()
         },
         ..button::Style::default()
     }
@@ -265,14 +304,7 @@ pub fn card(theme: &Theme) -> container::Style {
             width: 1.0,
             radius: 12.0.into(),
         },
-        shadow: Shadow {
-            color: Color {
-                a: 0.25,
-                ..Color::BLACK
-            },
-            offset: Vector::new(0.0, 8.0),
-            blur_radius: 28.0,
-        },
+        shadow: raised(theme, 8.0, 28.0),
         ..filled(colors.surface, colors.text)
     }
 }
