@@ -22,6 +22,9 @@ with [Iced](https://iced.rs).
 | F8, Delete | Move to the trash; with Shift, delete for good |
 | Ctrl+F | Connect the pane to an FTP server |
 | Ctrl+D | Disconnect |
+| Ctrl+T | A new tab on the same folder |
+| Ctrl+W | Close the tab |
+| Ctrl+Tab, Ctrl+Shift+Tab | The next tab, the one before |
 
 ## FTP
 

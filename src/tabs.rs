@@ -1,0 +1,380 @@
+//! The tabs of one side of the window: each a pane of its own, one of them shown.
+//!
+//! A tab that is not shown is not kept up to date; it reads its folder again when it
+//! comes back into view.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use iced::alignment::Vertical;
+use iced::widget::{button, column, container, row, text};
+use iced::{Element, Length, Task};
+
+use crate::fs::Location;
+use crate::pane::{self, Pane};
+use crate::theme;
+use crate::ui::{here, plain};
+
+const BAR_HEIGHT: f32 = 32.0;
+const TAB_WIDTH: f32 = 180.0;
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    /// For the pane of the tab with that id, which may be closed by now.
+    Pane(u64, pane::Message),
+    Chosen(usize),
+    Closed(usize),
+    Added,
+}
+
+impl Message {
+    /// A click on this side of the window, which the keys then go to.
+    pub fn is_click(&self) -> bool {
+        match self {
+            Self::Pane(_, message) => matches!(
+                message,
+                pane::Message::Pressed(_) | pane::Message::Opened(_)
+            ),
+            Self::Chosen(_) | Self::Closed(_) | Self::Added => true,
+        }
+    }
+}
+
+/// What the app does after the tabs took a message.
+pub enum Action {
+    None,
+    Run(Task<Message>),
+    /// Enter on a file, with its path in the location of the tab shown.
+    Activate(PathBuf),
+}
+
+pub struct Tabs {
+    tabs: Vec<Tab>,
+    shown: usize,
+    ids: u64,
+    height: f32,
+}
+
+struct Tab {
+    /// Tells the tab from the others for as long as the app runs: an answer that was
+    /// on its way while tabs were closed or reordered still finds its own.
+    id: u64,
+    pane: Pane,
+    /// Where the tab was on the local disk before it went to a server.
+    local_before: Option<Location>,
+}
+
+impl Tabs {
+    pub fn new(location: Location) -> (Self, Task<Message>) {
+        let mut tabs = Self {
+            tabs: Vec::new(),
+            shown: 0,
+            ids: 0,
+            height: 0.0,
+        };
+        let task = tabs.insert(0, location, None);
+        (tabs, task)
+    }
+
+    pub fn current(&self) -> &Pane {
+        &self.tabs[self.shown].pane
+    }
+
+    pub fn current_mut(&mut self) -> &mut Pane {
+        &mut self.tabs[self.shown].pane
+    }
+
+    /// `message` as one for the tab shown.
+    pub fn to_current(&self, message: pane::Message) -> Message {
+        Message::Pane(self.tabs[self.shown].id, message)
+    }
+
+    pub fn update(&mut self, message: Message) -> Action {
+        match message {
+            Message::Pane(id, message) => {
+                let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+                    return Action::None;
+                };
+                match tab.pane.update(message) {
+                    pane::Action::None => Action::None,
+                    pane::Action::Run(task) => Action::Run(from_pane(id, task)),
+                    pane::Action::Activate(path) => Action::Activate(path),
+                }
+            }
+            Message::Chosen(index) => Action::Run(self.show(index)),
+            Message::Closed(index) => Action::Run(self.close(index)),
+            Message::Added => Action::Run(self.add()),
+        }
+    }
+
+    /// A new tab next to the one shown, on the same folder.
+    pub fn add(&mut self) -> Task<Message> {
+        let tab = &self.tabs[self.shown];
+        let location = tab.pane.location().clone();
+        let local_before = tab.local_before.clone();
+        self.shown += 1;
+        self.insert(self.shown, location, local_before)
+    }
+
+    pub fn close_current(&mut self) -> Task<Message> {
+        self.close(self.shown)
+    }
+
+    /// The tab after the one shown, or before it, around the ends.
+    pub fn step(&mut self, forward: bool) -> Task<Message> {
+        let count = self.tabs.len();
+        let by = if forward { 1 } else { count - 1 };
+        self.show((self.shown + by) % count)
+    }
+
+    /// Reads the folder of the tab shown again, with the cursor on `focus`, or left
+    /// where it is.
+    pub fn refresh(&mut self, focus: Option<OsString>) -> Task<Message> {
+        let tab = &mut self.tabs[self.shown];
+        from_pane(tab.id, tab.pane.refresh(focus))
+    }
+
+    /// The tab shown goes to the server, and remembers where it was on the local disk.
+    pub fn connect(&mut self, server: Location) -> Task<Message> {
+        let tab = &mut self.tabs[self.shown];
+        if tab.pane.location().is_local() {
+            tab.local_before = Some(tab.pane.location().clone());
+        }
+        from_pane(tab.id, tab.pane.open(server))
+    }
+
+    /// The tab shown leaves the server for where it was on the local disk.
+    pub fn disconnect(&mut self) -> Task<Message> {
+        let tab = &mut self.tabs[self.shown];
+        if tab.pane.location().is_local() {
+            return Task::none();
+        }
+        let back = tab.local_before.take().unwrap_or_else(|| {
+            Location::local(std::env::home_dir().unwrap_or_else(|| PathBuf::from("/")))
+        });
+        from_pane(tab.id, tab.pane.open(back))
+    }
+
+    /// The height the side has to draw in.
+    pub fn set_height(&mut self, height: f32) {
+        self.height = height;
+        for tab in &mut self.tabs {
+            tab.pane.set_height(height - BAR_HEIGHT);
+        }
+    }
+
+    fn insert(
+        &mut self,
+        index: usize,
+        location: Location,
+        local_before: Option<Location>,
+    ) -> Task<Message> {
+        self.ids += 1;
+        let id = self.ids;
+        let (mut pane, task) = Pane::new(location);
+        pane.set_height(self.height - BAR_HEIGHT);
+        self.tabs.insert(
+            index,
+            Tab {
+                id,
+                pane,
+                local_before,
+            },
+        );
+        from_pane(id, task)
+    }
+
+    fn show(&mut self, index: usize) -> Task<Message> {
+        if index >= self.tabs.len() || index == self.shown {
+            return Task::none();
+        }
+        self.shown = index;
+        self.refresh(None)
+    }
+
+    /// The last tab stays: a side always shows something.
+    fn close(&mut self, index: usize) -> Task<Message> {
+        if index >= self.tabs.len() || self.tabs.len() == 1 {
+            return Task::none();
+        }
+        self.tabs.remove(index);
+        if index < self.shown {
+            self.shown -= 1;
+            return Task::none();
+        }
+        if index > self.shown {
+            return Task::none();
+        }
+        self.shown = self.shown.min(self.tabs.len() - 1);
+        self.refresh(None)
+    }
+}
+
+fn from_pane(id: u64, task: Task<pane::Message>) -> Task<Message> {
+    task.map(move |message| Message::Pane(id, message))
+}
+
+/// The folder's name, as there is no room for the path.
+fn caption(location: &Location) -> String {
+    match location.dir.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None if location.is_local() => "/".to_owned(),
+        None => location.backend.label(),
+    }
+}
+
+#[cfg_attr(feature = "tasket", tasket_probe_macros::locate)]
+impl Tabs {
+    pub fn view(&self, active: bool) -> Element<'_, Message> {
+        let tabs = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| self.tab(index, tab, active));
+        let add = here(
+            button(text("+").size(16))
+                .padding([2.0, 10.0])
+                .style(theme::quiet_button)
+                .on_press(Message::Added),
+        );
+        let bar = container(row(tabs).push(add).spacing(2).align_y(Vertical::Bottom))
+            .height(BAR_HEIGHT)
+            .width(Length::Fill)
+            .padding([0.0, 6.0])
+            .align_y(Vertical::Bottom)
+            .clip(true)
+            .style(theme::tab_bar);
+        let tab = &self.tabs[self.shown];
+        let id = tab.id;
+        let pane = tab
+            .pane
+            .view(active)
+            .map(move |message| Message::Pane(id, message));
+        column![bar, pane].into()
+    }
+
+    fn tab(&self, index: usize, tab: &Tab, active: bool) -> Element<'_, Message> {
+        let shown = index == self.shown;
+        let name = plain(caption(tab.pane.location())).size(13);
+        let mut label = row![container(name).width(Length::Fill).clip(true)]
+            .spacing(6)
+            .align_y(Vertical::Center);
+        if self.tabs.len() > 1 {
+            label = label.push(here(
+                button(text("\u{d7}").size(14))
+                    .padding([0.0, 4.0])
+                    .style(theme::quiet_button)
+                    .on_press(Message::Closed(index)),
+            ));
+        }
+        let tab = button(label)
+            .width(Length::Fill)
+            .padding([5.0, 10.0])
+            .style(move |theme, status| theme::tab(theme, status, shown, active))
+            .on_press(Message::Chosen(index));
+        container(here(tab)).max_width(TAB_WIDTH).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testdir::TestDir;
+
+    fn tabs(dir: &TestDir) -> Tabs {
+        Tabs::new(Location::local(dir.path().to_owned())).0
+    }
+
+    fn shown_dir(tabs: &Tabs) -> PathBuf {
+        tabs.current().location().dir.clone()
+    }
+
+    #[test]
+    fn a_new_tab_opens_next_to_the_one_shown_on_the_same_folder() {
+        let dir = TestDir::new();
+        let mut tabs = tabs(&dir);
+        let _ = tabs.add();
+        assert_eq!((tabs.tabs.len(), tabs.shown), (2, 1));
+        assert_eq!(shown_dir(&tabs), dir.path());
+
+        let _ = tabs.step(true);
+        assert_eq!(tabs.shown, 0);
+        let _ = tabs.add();
+        let ids: Vec<u64> = tabs.tabs.iter().map(|tab| tab.id).collect();
+        assert_eq!((ids, tabs.shown), (vec![1, 3, 2], 1));
+        let _ = tabs.step(false);
+        let _ = tabs.step(false);
+        assert_eq!(tabs.shown, 2);
+    }
+
+    #[test]
+    fn closing_keeps_the_tab_shown_in_view_and_the_last_tab_open() {
+        let dir = TestDir::new();
+        let mut tabs = tabs(&dir);
+        let _ = tabs.add();
+        let _ = tabs.add();
+        let shown = tabs.tabs[2].id;
+
+        let _ = tabs.update(Message::Closed(0));
+        assert_eq!(tabs.tabs[tabs.shown].id, shown);
+        let _ = tabs.close_current();
+        assert_eq!((tabs.tabs.len(), tabs.shown), (1, 0));
+        let _ = tabs.close_current();
+        assert_eq!(tabs.tabs.len(), 1);
+    }
+
+    #[test]
+    fn a_listing_reaches_its_own_tab_and_none_once_that_is_closed() {
+        let dir = TestDir::new();
+        std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+        let mut tabs = tabs(&dir);
+        let _ = tabs.add();
+        let listed = || pane::Message::Listed {
+            generation: 1,
+            listing: crate::fs::Backend::list(&crate::fs::local::Local, dir.path())
+                .map_err(|err| err.to_string()),
+        };
+
+        let _ = tabs.update(Message::Pane(1, listed()));
+        assert!(!tabs.current().holds("a.txt".as_ref()), "tab 2 is shown");
+        let _ = tabs.step(true);
+        assert!(tabs.current().holds("a.txt".as_ref()));
+
+        let _ = tabs.update(Message::Closed(1));
+        assert!(matches!(
+            tabs.update(Message::Pane(2, listed())),
+            Action::None
+        ));
+    }
+
+    #[test]
+    fn a_tab_comes_back_from_a_server_to_where_it_was() {
+        let dir = TestDir::new();
+        let server = crate::fs::ftp::fake::FakeServer::start();
+        let mut tabs = tabs(&dir);
+        let remote = Location {
+            backend: std::sync::Arc::new(server.connect()),
+            dir: PathBuf::from("/"),
+        };
+        let _ = tabs.connect(remote.clone());
+        let _ = tabs.update(Message::Pane(
+            1,
+            pane::Message::Listed {
+                generation: 2,
+                listing: Ok(Vec::new()),
+            },
+        ));
+        assert!(!tabs.current().location().is_local());
+        assert_eq!(caption(tabs.current().location()), remote.backend.label());
+
+        let _ = tabs.disconnect();
+        let _ = tabs.update(Message::Pane(
+            1,
+            pane::Message::Listed {
+                generation: 3,
+                listing: Ok(Vec::new()),
+            },
+        ));
+        assert_eq!(shown_dir(&tabs), dir.path());
+    }
+}

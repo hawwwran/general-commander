@@ -1,7 +1,7 @@
 //! The colours of the panes, taken from Iced's theme so that they follow the desktop's
 //! light or dark setting.
 
-use iced::widget::container;
+use iced::widget::{button, container};
 use iced::{Border, Color, Theme};
 
 /// The path above a pane; the active pane's stands out.
@@ -88,4 +88,54 @@ pub fn selected(theme: &Theme) -> Color {
 /// The text of a notice that something failed.
 pub fn failure(theme: &Theme) -> Color {
     theme.extended_palette().danger.strong.color
+}
+
+/// The strip the tabs of a side stand on.
+pub fn tab_bar(theme: &Theme) -> container::Style {
+    let pair = theme.extended_palette().background.weak;
+    container::Style {
+        background: Some(pair.color.into()),
+        text_color: Some(pair.text),
+        ..container::Style::default()
+    }
+}
+
+/// A tab. The one shown joins the pane under it, and is tinted on the side the keys
+/// go to.
+pub fn tab(theme: &Theme, status: button::Status, shown: bool, active: bool) -> button::Style {
+    let palette = theme.extended_palette();
+    let pair = match (shown, active, status) {
+        (true, true, _) => palette.primary.base,
+        (true, false, _) => palette.background.strong,
+        (false, _, button::Status::Hovered | button::Status::Pressed) => palette.background.strong,
+        (false, ..) => palette.background.weak,
+    };
+    button::Style {
+        background: Some(pair.color.into()),
+        text_color: pair.text,
+        border: Border {
+            radius: iced::border::top(6.0),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    }
+}
+
+/// A button that is only its sign until the pointer is on it.
+pub fn quiet_button(theme: &Theme, status: button::Status) -> button::Style {
+    let palette = theme.extended_palette();
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: hovered.then(|| palette.background.strongest.color.into()),
+        text_color: if hovered {
+            palette.background.strongest.text
+        } else {
+            palette.background.weak.text
+        },
+        border: Border {
+            radius: 4.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    }
 }

@@ -1,5 +1,5 @@
-//! The window: two panes side by side, one of them active, the keys that drive them and
-//! what is asked or shown over them.
+//! The window: two sides, each with its tabs of panes, one side active, the keys that
+//! drive them and what is asked or shown over them.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -24,8 +24,9 @@ use crate::fs::{self, Entry, Location};
 use crate::launcher;
 use crate::netrc::Netrc;
 use crate::ops::{self, Existing, Job, Tracker, Transfer};
-use crate::pane::{self, Motion, Pane};
+use crate::pane::{self, Motion};
 use crate::scratch;
+use crate::tabs::{self, Tabs};
 use crate::theme;
 use crate::trust::Trust;
 use crate::ui::{here, plain};
@@ -47,7 +48,11 @@ const BAR: [(&str, Named); 6] = [
     ("F8 Delete", Named::F8),
 ];
 /// The buttons for the keys that go with Ctrl.
-const BAR_CTRL: [(&str, &str); 2] = [("Ctrl+F FTP", "f"), ("Ctrl+D Disconnect", "d")];
+const BAR_CTRL: [(&str, &str); 3] = [
+    ("Ctrl+F FTP", "f"),
+    ("Ctrl+D Disconnect", "d"),
+    ("Ctrl+T New tab", "t"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -73,7 +78,7 @@ impl Side {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    Pane(Side, pane::Message),
+    Pane(Side, tabs::Message),
     Key(Key, Modifiers),
     WindowOpened(window::Id),
     Resized(Size),
@@ -161,12 +166,11 @@ struct Working {
 }
 
 pub struct App {
-    panes: [Pane; 2],
+    /// The tabs of the left and of the right side; of each, one is shown.
+    panes: [Tabs; 2],
     active: Side,
     modal: Option<Modal>,
     window_height: f32,
-    /// Where each pane was on the local disk before it went to a server.
-    local_before: [Option<Location>; 2],
     connect_attempts: u64,
     /// The `.netrc` the logins are read from, each time a connection is asked for.
     netrc: Option<PathBuf>,
@@ -181,8 +185,8 @@ impl App {
     pub fn boot() -> (Self, Task<Message>) {
         let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let started_in = std::env::current_dir().unwrap_or_else(|_| home.clone());
-        let (left, list_left) = Pane::new(Location::local(started_in));
-        let (right, list_right) = Pane::new(Location::local(home));
+        let (left, list_left) = Tabs::new(Location::local(started_in));
+        let (right, list_right) = Tabs::new(Location::local(home));
         let mut app = Self::with(left, right);
         app.netrc = Netrc::path();
         app.trust = Trust::of_user();
@@ -200,7 +204,7 @@ impl App {
     /// them, show what is in them or add to them.
     #[cfg(test)]
     pub fn showing(left: Location, right: Location) -> Self {
-        Self::with(Pane::new(left).0, Pane::new(right).0)
+        Self::with(Tabs::new(left).0, Tabs::new(right).0)
     }
 
     #[cfg(test)]
@@ -215,13 +219,12 @@ impl App {
         self
     }
 
-    fn with(left: Pane, right: Pane) -> Self {
+    fn with(left: Tabs, right: Tabs) -> Self {
         Self {
             panes: [left, right],
             active: Side::Left,
             modal: None,
             window_height: 0.0,
-            local_before: [None, None],
             connect_attempts: 0,
             netrc: None,
             trust: Trust::nowhere(),
@@ -253,13 +256,10 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Pane(side, message) => {
-                if matches!(
-                    message,
-                    pane::Message::Pressed(_) | pane::Message::Opened(_)
-                ) {
+                if message.is_click() {
                     self.active = side;
                 }
-                self.pane(side, message)
+                self.tabs(side, message)
             }
             Message::Key(key, modifiers) => self.key(&key, modifiers),
             Message::WindowOpened(id) => window::size(id).map(Message::Resized),
@@ -275,7 +275,7 @@ impl App {
             }
             Message::Launched(side, launched) => {
                 if let Err(err) = launched {
-                    self.panes[side.index()].notify(err);
+                    self.panes[side.index()].current_mut().notify(err);
                 }
                 Task::none()
             }
@@ -298,7 +298,7 @@ impl App {
                 self.refresh(side.other(), None),
             ]),
             Message::Changed(side, Err(err)) => {
-                self.panes[side.index()].notify(err);
+                self.panes[side.index()].current_mut().notify(err);
                 Task::none()
             }
             Message::JobDone(done) => self.job_done(done),
@@ -349,6 +349,14 @@ impl App {
             None => {}
         }
         let message = match key.as_ref() {
+            Key::Named(Named::Tab) if modifiers.command() => {
+                let forward = !modifiers.shift();
+                return self.on_tabs(|tabs| tabs.step(forward));
+            }
+            Key::Character("t" | "T") if modifiers.command() => return self.on_tabs(Tabs::add),
+            Key::Character("w" | "W") if modifiers.command() => {
+                return self.on_tabs(Tabs::close_current);
+            }
             Key::Named(Named::Tab) => {
                 self.active = self.active.other();
                 return Task::none();
@@ -372,18 +380,37 @@ impl App {
             Key::Named(Named::Space) => pane::Message::Select { advance: false },
             Key::Character("r" | "R") if modifiers.command() => pane::Message::Reload,
             Key::Character("f" | "F") if modifiers.command() => return self.ask_connect(),
-            Key::Character("d" | "D") if modifiers.command() => return self.disconnect(),
+            Key::Character("d" | "D") if modifiers.command() => {
+                return self.on_tabs(Tabs::disconnect);
+            }
             _ => return Task::none(),
         };
         self.pane(self.active, message)
     }
 
+    /// A message for the pane the side shows.
     fn pane(&mut self, side: Side, message: pane::Message) -> Task<Message> {
+        let message = self.panes[side.index()].to_current(message);
+        self.tabs(side, message)
+    }
+
+    #[cfg(test)]
+    pub fn tell_pane(&mut self, side: Side, message: pane::Message) {
+        let _ = self.pane(side, message);
+    }
+
+    fn tabs(&mut self, side: Side, message: tabs::Message) -> Task<Message> {
         match self.panes[side.index()].update(message) {
-            pane::Action::None => Task::none(),
-            pane::Action::Run(task) => task.map(move |message| Message::Pane(side, message)),
-            pane::Action::Activate(path) => self.launch(side, path),
+            tabs::Action::None => Task::none(),
+            tabs::Action::Run(task) => task.map(move |message| Message::Pane(side, message)),
+            tabs::Action::Activate(path) => self.launch(side, path),
         }
+    }
+
+    /// Does to the tabs of the active side what a key asks for.
+    fn on_tabs(&mut self, change: impl FnOnce(&mut Tabs) -> Task<tabs::Message>) -> Task<Message> {
+        let side = self.active;
+        change(&mut self.panes[side.index()]).map(move |message| Message::Pane(side, message))
     }
 
     fn refresh(&mut self, side: Side, focus: Option<OsString>) -> Task<Message> {
@@ -392,14 +419,9 @@ impl App {
             .map(move |message| Message::Pane(side, message))
     }
 
-    fn open(&mut self, side: Side, location: Location) -> Task<Message> {
-        self.panes[side.index()]
-            .open(location)
-            .map(move |message| Message::Pane(side, message))
-    }
-
     fn launch(&mut self, side: Side, path: PathBuf) -> Task<Message> {
         match self.panes[side.index()]
+            .current()
             .location()
             .backend
             .local_path(&path)
@@ -411,7 +433,7 @@ impl App {
 
     /// Copies a remote file to the local disk, for what works on local files only.
     fn fetch(&mut self, side: Side, remote: PathBuf, then: Then) -> Task<Message> {
-        let pane = &mut self.panes[side.index()];
+        let pane = self.panes[side.index()].current_mut();
         let copy = match scratch::file(remote.file_name().unwrap_or_default()) {
             Ok(copy) => copy,
             Err(err) => {
@@ -469,7 +491,7 @@ impl App {
         } = fetch;
         if let Err(err) = fetched {
             scratch::discard(&copy);
-            self.panes[side.index()].notify(err);
+            self.panes[side.index()].current_mut().notify(err);
             return Task::none();
         }
         match then {
@@ -489,14 +511,14 @@ impl App {
         let home = match uploaded {
             Ok(home) => home,
             Err(err) => {
-                let pane = &mut self.panes[self.active.index()];
+                let pane = self.panes[self.active.index()].current_mut();
                 pane.notify(format!("{name} was not uploaded: {err}"));
                 return Task::none();
             }
         };
         let mut tasks = Vec::new();
         for side in [Side::Left, Side::Right] {
-            let pane = &mut self.panes[side.index()];
+            let pane = self.panes[side.index()].current_mut();
             let shown = pane.location();
             if shown.same_tree(&home) && shown.dir == home.dir {
                 pane.inform(format!("Uploaded: {name}"));
@@ -514,7 +536,7 @@ impl App {
 
     /// F3: the file under the cursor, whatever is selected.
     fn view_file(&mut self) -> Task<Message> {
-        let pane = &mut self.panes[self.active.index()];
+        let pane = self.panes[self.active.index()].current_mut();
         let Some(entry) = pane.cursor_entry().filter(|entry| !entry.is_dir) else {
             return Task::none();
         };
@@ -529,7 +551,7 @@ impl App {
     /// a local copy, which goes back to the server each time it is saved.
     fn edit_file(&mut self) -> Task<Message> {
         let side = self.active;
-        let pane = &mut self.panes[side.index()];
+        let pane = self.panes[side.index()].current_mut();
         let Some(entry) = pane.cursor_entry().filter(|entry| !entry.is_dir) else {
             return Task::none();
         };
@@ -567,8 +589,8 @@ impl App {
 
     /// F5 and F6: what is marked in the active pane goes to the other pane's folder.
     fn ask_transfer(&mut self, moving: bool) -> Task<Message> {
-        let from = &self.panes[self.active.index()];
-        let to = &self.panes[self.active.other().index()];
+        let from = self.panes[self.active.index()].current();
+        let to = self.panes[self.active.other().index()].current();
         let entries = from.marked();
         if entries.is_empty() {
             return Task::none();
@@ -593,7 +615,9 @@ impl App {
             }
         };
         if let Some(why) = transfer(Existing::Skip).refusal() {
-            self.panes[self.active.index()].notify(why.to_owned());
+            self.panes[self.active.index()]
+                .current_mut()
+                .notify(why.to_owned());
             return Task::none();
         }
         let (dialog, jobs) = if clashes == 0 {
@@ -617,7 +641,7 @@ impl App {
     /// F8 and Delete put what is marked into the trash, where the location has one. With
     /// Shift, and where there is no trash, it is deleted for good.
     fn ask_delete(&mut self, for_good: bool) -> Task<Message> {
-        let pane = &self.panes[self.active.index()];
+        let pane = self.panes[self.active.index()].current();
         let entries = pane.marked();
         if entries.is_empty() {
             return Task::none();
@@ -649,7 +673,7 @@ impl App {
     }
 
     fn ask_rename(&mut self) -> Task<Message> {
-        let Some(entry) = self.panes[self.active.index()].cursor_entry() else {
+        let Some(entry) = self.panes[self.active.index()].current().cursor_entry() else {
             return Task::none();
         };
         let name = entry.name.clone();
@@ -679,7 +703,9 @@ impl App {
         let plan = match connect::plan(typed, netrc) {
             Ok(plan) => plan,
             Err(why) => {
-                self.panes[side.index()].notify(why.to_owned());
+                self.panes[side.index()]
+                    .current_mut()
+                    .notify(why.to_owned());
                 return Task::none();
             }
         };
@@ -721,15 +747,10 @@ impl App {
             return Task::none();
         };
         let side = connecting.side;
-        let pane = &mut self.panes[side.index()];
         match opened {
-            Ok(location) => {
-                if pane.location().is_local() {
-                    self.local_before[side.index()] = Some(pane.location().clone());
-                }
-                self.open(side, location)
-            }
-            // Never without asking: the password would go over the network as it is.
+            Ok(server) => self.panes[side.index()]
+                .connect(server)
+                .map(move |message| Message::Pane(side, message)),
             // Encrypted, though with nobody vouching for the other end: better than not
             // encrypted, and the user's to decide.
             Err(Failure::Untrusted { why, fingerprint }) => {
@@ -754,6 +775,7 @@ impl App {
                     Dialog::confirm("Certificate not trusted", lines, &["Trust and connect"], 1);
                 self.ask(dialog, Pending::Trust(side, connecting.plan, fingerprint))
             }
+            // Never without asking: the password would go over the network as it is.
             Err(Failure::Unsecured(why)) if matches!(connecting.security, Security::Tls(_)) => {
                 let host = &connecting.plan.account.host;
                 let lines = vec![
@@ -768,22 +790,11 @@ impl App {
                 self.ask(dialog, Pending::Unencrypted(side, connecting.plan))
             }
             Err(failure) => {
+                let pane = self.panes[side.index()].current_mut();
                 pane.notify(failure.to_string());
                 Task::none()
             }
         }
-    }
-
-    /// Ctrl+D: the active pane leaves the server for where it was on the local disk.
-    fn disconnect(&mut self) -> Task<Message> {
-        let side = self.active;
-        if self.panes[side.index()].location().is_local() {
-            return Task::none();
-        }
-        let back = self.local_before[side.index()].take().unwrap_or_else(|| {
-            Location::local(std::env::home_dir().unwrap_or_else(|| PathBuf::from("/")))
-        });
-        self.open(side, back)
     }
 
     fn answer(&mut self, outcome: dialog::Outcome) -> Task<Message> {
@@ -848,14 +859,14 @@ impl App {
             }
             report = Some(counted);
         }
-        for pane in &mut self.panes {
-            pane.clear_selection();
+        for tabs in &mut self.panes {
+            tabs.current_mut().clear_selection();
         }
         let tasks = Task::batch([
             self.refresh(Side::Left, None),
             self.refresh(Side::Right, None),
         ]);
-        let pane = &mut self.panes[self.active.index()];
+        let pane = self.panes[self.active.index()].current_mut();
         match (done, report) {
             (Ok(()), Some(counted)) => pane.inform(counted),
             (Ok(()), None) => {}
@@ -866,7 +877,7 @@ impl App {
     }
 
     fn make_folder(&mut self, side: Side, name: String) -> Task<Message> {
-        let pane = &mut self.panes[side.index()];
+        let pane = self.panes[side.index()].current_mut();
         let name = match entry_name(&name) {
             Ok(name) => name,
             Err(why) => {
@@ -885,7 +896,7 @@ impl App {
     }
 
     fn rename(&mut self, side: Side, from: OsString, to: String) -> Task<Message> {
-        let pane = &mut self.panes[side.index()];
+        let pane = self.panes[side.index()].current_mut();
         let to = match entry_name(&to) {
             Ok(to) if to == from => return Task::none(),
             // A rename onto a file that is there would replace it without a word.

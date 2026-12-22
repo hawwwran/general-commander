@@ -30,7 +30,7 @@ fn app(left: &TestDir, right: &TestDir) -> App {
             generation: 1,
             listing: Local.list(dir.path()).map_err(|err| err.to_string()),
         };
-        let _ = app.update(Message::Pane(side, listed));
+        app.tell_pane(side, listed);
     }
     let _ = app.update(Message::Resized(WINDOW));
     app
@@ -255,7 +255,7 @@ fn listed(app: &mut App, side: Side, generation: u64, location: &Location) {
         generation,
         listing: listing.map_err(|err| err.to_string()),
     };
-    let _ = app.update(Message::Pane(side, listed));
+    app.tell_pane(side, listed);
 }
 
 #[test]
@@ -483,4 +483,47 @@ fn a_certificate_that_fails_the_check_is_trusted_when_the_user_says_so() {
         ui.find("This is not the certificate you trusted for this server before.")
             .is_ok()
     );
+}
+
+#[test]
+fn ctrl_t_opens_a_tab_and_ctrl_w_closes_it() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    fs::create_dir(left.path().join("photos")).unwrap();
+    let mut app = app(&left, &right);
+    assert!(
+        screen(&app).find("\u{d7}").is_err(),
+        "one tab cannot be closed"
+    );
+
+    key(&mut app, Named::ArrowDown);
+    key(&mut app, Named::Enter);
+    let photos = left.path().join("photos");
+    listed(&mut app, Side::Left, 2, &Location::local(photos.clone()));
+    ctrl(&mut app, "t");
+    listed(&mut app, Side::Left, 1, &Location::local(photos.clone()));
+    key(&mut app, Named::Backspace);
+    listed(
+        &mut app,
+        Side::Left,
+        2,
+        &Location::local(left.path().to_owned()),
+    );
+    keep(&app, "tabs");
+    {
+        let mut ui = screen(&app);
+        assert!(
+            ui.find("photos").is_ok(),
+            "the first tab and the row of the folder"
+        );
+        assert!(ui.find(left.path().display().to_string()).is_ok());
+    }
+
+    // Back on the first tab, which is still in the folder.
+    let _ = app.update(Message::Key(Key::Named(Named::Tab), Modifiers::CTRL));
+    assert!(screen(&app).find(photos.display().to_string()).is_ok());
+
+    ctrl(&mut app, "w");
+    let mut ui = screen(&app);
+    assert!(ui.find(left.path().display().to_string()).is_ok());
+    assert!(ui.find("\u{d7}").is_err());
 }

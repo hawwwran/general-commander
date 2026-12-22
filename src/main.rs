@@ -13,6 +13,7 @@ mod ops;
 mod pane;
 mod scratch;
 mod spawn;
+mod tabs;
 #[cfg(test)]
 mod testdir;
 mod theme;
