@@ -1,0 +1,71 @@
+# General Commander
+
+A two-pane file manager for Linux with FTP, driven from the keyboard. Written in Rust
+with [Iced](https://iced.rs).
+
+## Keys
+
+| Key | What it does |
+| --- | --- |
+| Tab | The other pane |
+| Arrows, PgUp, PgDn, Home, End | Move the cursor |
+| Enter | Go into a folder; run a program; open any other file in its application |
+| Backspace | The parent folder |
+| Insert, Space | Select (Insert moves on) |
+| Ctrl+R | Read the folder again |
+| F3 | View the file: text, raw characters or hex (1, 2, 3 switch) |
+| F4 | Edit the file in an editor outside the app |
+| F5 | Copy to the other pane |
+| F6 | Move to the other pane |
+| Shift+F6 | Rename |
+| F7 | New folder |
+| F8, Delete | Move to the trash; with Shift, delete for good |
+| Ctrl+F | Connect the pane to an FTP server |
+| Ctrl+D | Disconnect |
+
+## FTP
+
+Ctrl+F asks for a server: `ftp.example.org`, `user@ftp.example.org`, with `:port`, or a
+whole `ftp://` address. The machines of `~/.netrc` (or the file `$NETRC` names) are
+listed to pick from, and the login the address leaves out is taken from there. A password
+that nothing gives is asked for. Without any login the app logs in as `anonymous`.
+
+The connection is encrypted with explicit TLS and the server's certificate is checked
+against the certificate authorities of the system. When that fails the app says why and
+asks before it logs in without encryption; a pane on such a connection says "not
+encrypted" in its header. A server with a certificate of its own making can so far be
+used only that way.
+
+F3, F4 and Enter on a remote file work on a copy in `~/.cache/general-commander`, which
+is removed when the app ends. A file opened with F4 is uploaded each time the editor
+saves it.
+
+## Settings
+
+`~/.config/general-commander/config`, lines of `key = value`:
+
+```text
+# The editor F4 starts, with the file as its last argument.
+editor = code --wait
+```
+
+Without it F4 uses `$VISUAL`, then the application the desktop opens plain text with.
+
+## Building
+
+```bash
+cargo build --release
+```
+
+The toolchain is pinned in `rust-toolchain.toml`. `gio` and `xdg-mime` are used at run
+time for the trash and for opening files.
+
+`cargo dev` runs a build with Tasket's widget picker, which needs the `hwnhub` registry
+set up in `.cargo/config.toml`.
+
+Dependencies are pinned and no release younger than 14 days is taken:
+`scripts/check-dependency-age --check-yanked` checks the lock file.
+
+## Licence
+
+AGPL-3.0-only, see [LICENSE](LICENSE).
