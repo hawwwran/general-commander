@@ -653,3 +653,44 @@ fn a_long_list_has_a_scrollbar_and_a_title_says_what_orders_it() {
     assert!(ui.find("Size \u{2193}").is_ok());
     assert!(ui.find("Name").is_ok());
 }
+
+#[test]
+fn the_window_comes_back_with_the_tabs_it_had() {
+    let (left, right, state) = (TestDir::new(), TestDir::new(), TestDir::new());
+    fs::create_dir(left.path().join("docs")).unwrap();
+    let file = state.path().join("session");
+    let store = || crate::session::Store::at(Some(file.clone()));
+    fs::write(
+        &file,
+        format!(
+            "left shown {}\nright shown {}\n",
+            left.path().display(),
+            right.path().display()
+        ),
+    )
+    .unwrap();
+
+    let (mut first, _) = App::starting(store());
+    ctrl(&mut first, "t");
+    ctrl(&mut first, "l");
+    first.tell_pane(Side::Left, pane::Message::PathTyped("docs".into()));
+    first.tell_pane(Side::Left, pane::Message::PathSubmitted);
+    listed(
+        &mut first,
+        Side::Left,
+        2,
+        &Location::local(left.path().join("docs")),
+    );
+    key(&mut first, Named::Tab);
+
+    let (second, _) = App::starting(store());
+    let mut ui = screen(&second);
+    let left_name = left.path().file_name().unwrap().to_str().unwrap();
+    assert!(ui.find(left_name).is_ok(), "the first tab is still there");
+    assert!(ui.find("docs").is_ok(), "the second tab too");
+    assert!(
+        ui.find(left.path().join("docs").display().to_string().as_str())
+            .is_ok(),
+        "and it is the one shown"
+    );
+}

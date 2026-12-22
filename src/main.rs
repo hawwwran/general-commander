@@ -14,6 +14,7 @@ mod ops;
 mod pane;
 mod scratch;
 mod scrollbar;
+mod session;
 mod spawn;
 mod tabs;
 #[cfg(test)]

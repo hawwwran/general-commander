@@ -233,6 +233,14 @@ pub fn quiet_button(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// A button that is not to be seen, and keeps the room of one that is.
+pub fn unseen_button(_: &Theme, _: button::Status) -> button::Style {
+    button::Style {
+        text_color: Color::TRANSPARENT,
+        ..button::Style::default()
+    }
+}
+
 /// The button Enter stands for.
 pub fn main_button(theme: &Theme, status: button::Status) -> button::Style {
     let colors = colors(theme);

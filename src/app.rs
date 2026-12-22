@@ -26,6 +26,7 @@ use crate::netrc::Netrc;
 use crate::ops::{self, Existing, Job, Tracker, Transfer};
 use crate::pane::{self, Motion};
 use crate::scratch;
+use crate::session::{self, Session};
 use crate::tabs::{self, Tabs};
 use crate::theme;
 use crate::trust::Trust;
@@ -182,21 +183,45 @@ pub struct App {
     /// The `.netrc` the logins are read from, each time a connection is asked for.
     netrc: Option<PathBuf>,
     trust: Trust,
+    session: session::Store,
     edits: Edits,
     #[cfg(feature = "tasket")]
     probe: tasket_probe::Probe,
 }
 
 impl App {
-    /// The left pane starts where the app was started from, the right one at home.
+    /// With the tabs of the last run. Without one, the left pane starts where the app
+    /// was started from and the right one at home.
     pub fn boot() -> (Self, Task<Message>) {
-        let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-        let started_in = std::env::current_dir().unwrap_or_else(|_| home.clone());
-        let (left, list_left) = Tabs::new(Location::local(started_in));
-        let (right, list_right) = Tabs::new(Location::local(home));
-        let mut app = Self::with(left, right);
+        let (mut app, tasks) = Self::starting(session::Store::of_user());
         app.netrc = Netrc::path();
         app.trust = Trust::of_user();
+        (app, tasks)
+    }
+
+    /// Without the user's `.netrc` and trusted certificates.
+    pub fn starting(session: session::Store) -> (Self, Task<Message>) {
+        let ((left, list_left), (right, list_right), active) = match session.last() {
+            Some(last) => (
+                Tabs::restored(&last.sides[0]),
+                Tabs::restored(&last.sides[1]),
+                last.active,
+            ),
+            None => {
+                let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+                let started_in = std::env::current_dir().unwrap_or_else(|_| home.clone());
+                (
+                    Tabs::new(Location::local(started_in)),
+                    Tabs::new(Location::local(home)),
+                    0,
+                )
+            }
+        };
+        let mut app = Self::with(left, right);
+        if active == Side::Right.index() {
+            app.active = Side::Right;
+        }
+        app.session = session;
         let tasks = Task::batch([
             list_left.map(|message| Message::Pane(Side::Left, message)),
             list_right.map(|message| Message::Pane(Side::Right, message)),
@@ -237,6 +262,7 @@ impl App {
             connect_attempts: 0,
             netrc: None,
             trust: Trust::nowhere(),
+            session: session::Store::nowhere(),
             edits: Edits::default(),
             #[cfg(feature = "tasket")]
             probe: tasket_probe::Probe::new(),
@@ -272,6 +298,17 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.react(message);
+        // After every message, as the folders of the tabs change with many of them;
+        // the store writes only when what it keeps is no longer so.
+        self.session.keep(Session {
+            sides: [self.panes[0].session(), self.panes[1].session()],
+            active: self.active.index(),
+        });
+        task
+    }
+
+    fn react(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Pane(side, message) => {
                 if message.is_click() {

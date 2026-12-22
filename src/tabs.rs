@@ -7,11 +7,12 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use iced::alignment::Vertical;
-use iced::widget::{button, column, container, row, text};
+use iced::widget::{button, column, container, mouse_area, row, text};
 use iced::{Element, Length, Size, Task};
 
 use crate::fs::Location;
 use crate::pane::{self, Pane};
+use crate::session;
 use crate::theme;
 use crate::ui::{here, plain};
 
@@ -32,6 +33,9 @@ pub enum Message {
     Chosen(usize),
     Closed(usize),
     Added,
+    /// The pointer came over the tab at that place, or left it.
+    Hovered(usize),
+    Unhovered(usize),
 }
 
 impl Message {
@@ -47,6 +51,7 @@ impl Message {
                     | pane::Message::Sorted(_)
             ),
             Self::Chosen(_) | Self::Closed(_) | Self::Added => true,
+            Self::Hovered(_) | Self::Unhovered(_) => false,
         }
     }
 }
@@ -64,6 +69,10 @@ pub struct Tabs {
     shown: usize,
     ids: u64,
     size: Size,
+    /// The place of the tab under the pointer, which shows its cross. A place and not
+    /// a tab: Iced tells of the pointer by place too, so a tab that comes to be under
+    /// the pointer as tabs open and close is known to be there without a word.
+    hovered: Option<usize>,
 }
 
 struct Tab {
@@ -82,9 +91,43 @@ impl Tabs {
             shown: 0,
             ids: 0,
             size: Size::ZERO,
+            hovered: None,
         };
         let task = tabs.insert(0, location, None);
         (tabs, task)
+    }
+
+    /// The tabs of the last run. Without any, one on the home folder.
+    pub fn restored(last: &session::Tabs) -> (Self, Task<Message>) {
+        let mut dirs = last.dirs.iter().cloned();
+        let first = dirs.next().unwrap_or_else(home);
+        let (mut tabs, first_listed) = Self::new(Location::local(first));
+        let mut listed = vec![first_listed];
+        for dir in dirs {
+            let at = tabs.tabs.len();
+            listed.push(tabs.insert(at, Location::local(dir), None));
+        }
+        tabs.shown = last.shown.min(tabs.tabs.len() - 1);
+        (tabs, Task::batch(listed))
+    }
+
+    /// What to show again in the next run: a tab on a server as the local folder it
+    /// came from.
+    pub fn session(&self) -> session::Tabs {
+        let local = |tab: &Tab| {
+            let location = tab.pane.location();
+            if location.is_local() {
+                location.dir.clone()
+            } else {
+                tab.local_before
+                    .as_ref()
+                    .map_or_else(home, |before| before.dir.clone())
+            }
+        };
+        session::Tabs {
+            dirs: self.tabs.iter().map(local).collect(),
+            shown: self.shown,
+        }
     }
 
     pub fn current(&self) -> &Pane {
@@ -115,6 +158,16 @@ impl Tabs {
             Message::Chosen(index) => Action::Run(self.show(index)),
             Message::Closed(index) => Action::Run(self.close(index)),
             Message::Added => Action::Run(self.add()),
+            Message::Hovered(index) => {
+                self.hovered = Some(index);
+                Action::None
+            }
+            Message::Unhovered(index) => {
+                if self.hovered == Some(index) {
+                    self.hovered = None;
+                }
+                Action::None
+            }
         }
     }
 
@@ -161,9 +214,10 @@ impl Tabs {
         if tab.pane.location().is_local() {
             return Task::none();
         }
-        let back = tab.local_before.take().unwrap_or_else(|| {
-            Location::local(std::env::home_dir().unwrap_or_else(|| PathBuf::from("/")))
-        });
+        let back = tab
+            .local_before
+            .take()
+            .unwrap_or_else(|| Location::local(home()));
         from_pane(tab.id, tab.pane.open(back))
     }
 
@@ -230,6 +284,10 @@ impl Tabs {
     }
 }
 
+fn home() -> PathBuf {
+    std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+}
+
 fn from_pane(id: u64, task: Task<pane::Message>) -> Task<Message> {
     task.map(move |message| Message::Pane(id, message))
 }
@@ -288,19 +346,28 @@ impl Tabs {
             .spacing(6)
             .align_y(Vertical::Center);
         if self.tabs.len() > 1 {
-            label = label.push(here(
-                button(text("\u{d7}").size(14))
-                    .padding([0.0, 5.0])
-                    .style(theme::quiet_button)
-                    .on_press(Message::Closed(index)),
-            ));
+            // Only on the tab under the pointer; its room is kept on the others, so
+            // that the names do not move as the pointer goes over the tabs.
+            let cross = button(text("\u{d7}").size(14)).padding([0.0, 5.0]);
+            label = label.push(if self.hovered == Some(index) {
+                here(
+                    cross
+                        .style(theme::quiet_button)
+                        .on_press(Message::Closed(index)),
+                )
+            } else {
+                cross.style(theme::unseen_button).into()
+            });
         }
         let tab = button(label)
             .width(Length::Fill)
             .padding([4.0, 10.0])
             .style(move |theme, status| theme::tab(theme, status, shown, active))
             .on_press(Message::Chosen(index));
-        container(here(tab)).width(self.tab_width()).into()
+        let tab = mouse_area(here(tab))
+            .on_enter(Message::Hovered(index))
+            .on_exit(Message::Unhovered(index));
+        container(tab).width(self.tab_width()).into()
     }
 }
 
@@ -373,6 +440,58 @@ mod tests {
             tabs.update(Message::Pane(2, listed())),
             Action::None
         ));
+    }
+
+    #[test]
+    fn the_cross_is_on_the_tab_under_the_pointer() {
+        let dir = TestDir::new();
+        let mut tabs = tabs(&dir);
+        let _ = tabs.add();
+        let _ = tabs.add();
+        let _ = tabs.update(Message::Hovered(1));
+        let _ = tabs.update(Message::Unhovered(0));
+        assert_eq!(tabs.hovered, Some(1), "leaving another tab changes nothing");
+
+        // The tab that takes the closed one's place is under the pointer now.
+        let _ = tabs.update(Message::Closed(1));
+        assert_eq!(tabs.hovered, Some(1));
+        let _ = tabs.update(Message::Unhovered(1));
+        assert_eq!(tabs.hovered, None);
+    }
+
+    #[test]
+    fn the_tabs_of_a_run_are_the_tabs_of_the_next() {
+        let dir = TestDir::new();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let (mut tabs, _) = Tabs::restored(&session::Tabs {
+            dirs: vec![dir.path().to_owned(), sub.clone()],
+            shown: 1,
+        });
+        assert_eq!(shown_dir(&tabs), sub);
+        assert_eq!(tabs.tabs.len(), 2);
+
+        // A tab on a server is kept as the folder it left.
+        let server = crate::fs::ftp::fake::FakeServer::start();
+        let _ = tabs.connect(Location {
+            backend: std::sync::Arc::new(server.connect()),
+            dir: PathBuf::from("/"),
+        });
+        let _ = tabs.update(Message::Pane(
+            2,
+            pane::Message::Listed {
+                generation: 2,
+                listing: Ok(Vec::new()),
+            },
+        ));
+        assert!(!tabs.current().location().is_local());
+        assert_eq!(
+            tabs.session(),
+            session::Tabs {
+                dirs: vec![dir.path().to_owned(), sub],
+                shown: 1,
+            }
+        );
     }
 
     #[test]
