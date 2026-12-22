@@ -31,6 +31,120 @@ pub enum Existing {
     Rename,
     /// The user is asked at each: see [`Tracker::answer`].
     Ask,
+    /// Overwritten where the file at the target is behind the one that comes, as
+    /// [`compare`] counts it: for bringing a folder up to date.
+    Outdated,
+}
+
+/// How a folder and all below it stands against another, file by file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Comparison {
+    /// Not at the target.
+    pub new: u64,
+    /// At the target, but behind: older, or of another size and not newer.
+    pub outdated: u64,
+    pub same: u64,
+    /// Of another size at the target and newer there: changed there, and left alone.
+    pub newer_there: u64,
+    /// At the top of the target and not here: left alone, and not looked into.
+    pub only_there: u64,
+    /// What bringing the target up to date has to carry.
+    pub bytes: u64,
+}
+
+impl Comparison {
+    /// How many files bringing the target up to date sends.
+    pub fn to_send(&self) -> u64 {
+        self.new + self.outdated
+    }
+}
+
+/// Whether the file at the target is behind the one that comes: the one that comes is
+/// newer, or the sizes differ and the one at the target is not the newer one. Where a
+/// time is not known, only the size tells.
+fn is_behind(coming: &Entry, there: &Entry) -> bool {
+    match (coming.modified, there.modified) {
+        (Some(coming_at), Some(there_at)) if coming_at > there_at => true,
+        (Some(coming_at), Some(there_at)) if coming_at < there_at => false,
+        _ => coming.size != there.size,
+    }
+}
+
+/// Compares what is in `from` with what is in `to`, all the way down. Blocks.
+pub fn compare(from: &Location, to: &Location) -> io::Result<(Comparison, Vec<Entry>)> {
+    let mut comparison = Comparison::default();
+    let entries = from.backend.list(&from.dir)?;
+    let there = to.backend.list(&to.dir)?;
+    let here: Names = by_name(entries.clone());
+    comparison.only_there = there
+        .iter()
+        .filter(|entry| !here.contains_key(&entry.name))
+        .count() as u64;
+    compare_in(from, &entries, Some((to, there)), &mut comparison)?;
+    Ok((comparison, entries))
+}
+
+/// `there` is None below a folder the target does not have: all in it is new.
+fn compare_in(
+    from: &Location,
+    entries: &[Entry],
+    there: Option<(&Location, Vec<Entry>)>,
+    comparison: &mut Comparison,
+) -> io::Result<()> {
+    let (to, there) = match there {
+        Some((to, there)) => (Some(to), by_name(there)),
+        None => (None, Names::new()),
+    };
+    // A link is left out, as the measuring of a copy leaves it out: it goes over as a
+    // link, or not at all.
+    for entry in entries.iter().filter(|entry| !entry.is_link) {
+        let found = there.get(&entry.name);
+        if entry.is_dir {
+            let inside = from.child(&entry.name);
+            let children = inside.backend.list(&inside.dir)?;
+            let below = match (to, found) {
+                (Some(to), Some(found)) if found.is_dir => {
+                    let to = to.child(&entry.name);
+                    let listed = to.backend.list(&to.dir)?;
+                    Some((to, listed))
+                }
+                _ => None,
+            };
+            let below = below.as_ref().map(|(to, listed)| (to, listed.clone()));
+            compare_in(&inside, &children, below, comparison)?;
+        } else {
+            match found {
+                None => {
+                    comparison.new += 1;
+                    comparison.bytes += entry.size;
+                }
+                Some(found) if !found.is_dir && is_behind(entry, found) => {
+                    comparison.outdated += 1;
+                    comparison.bytes += entry.size;
+                }
+                // Newer and of the same size is what a copy made earlier looks like.
+                Some(found)
+                    if !found.is_dir
+                        && found.size != entry.size
+                        && matches!(
+                            (found.modified, entry.modified),
+                            (Some(there_at), Some(coming_at)) if there_at > coming_at
+                        ) =>
+                {
+                    comparison.newer_there += 1;
+                }
+                Some(_) => comparison.same += 1,
+            }
+        }
+    }
+    Ok(())
+}
+
+fn by_name(entries: Vec<Entry>) -> Names {
+    entries
+        .into_iter()
+        .map(|entry| (entry.name.clone(), entry))
+        .collect()
 }
 
 /// A file that comes and the one of its name that is at the target, for the user to
@@ -374,7 +488,8 @@ impl<'a> Mover<'a> {
                 taken.insert(name.clone(), entry.clone());
                 Some(Place::Fresh(to_dir.join(name)))
             }
-            Existing::Older | Existing::Skip | Existing::Ask => None,
+            Existing::Outdated if is_behind(entry, there) => Some(Place::Over(target)),
+            Existing::Older | Existing::Skip | Existing::Ask | Existing::Outdated => None,
         })
     }
 
@@ -1000,6 +1115,62 @@ mod tests {
         assert_eq!(tracker.state().done, 1);
         assert_eq!(text(to.path().join("b.txt")), "beta");
         assert_eq!(fs::read_dir(from.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_folder_is_compared_and_then_brought_up_to_date() {
+        let (from, to) = (TestDir::new(), TestDir::new());
+        let at = |path: PathBuf, seconds: u64| {
+            let when = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_modified(when).unwrap();
+        };
+        let both = |name: &str, coming: (&str, u64), there: (&str, u64)| {
+            for (dir, (content, seconds)) in [(&from, coming), (&to, there)] {
+                fs::write(dir.path().join(name), content).unwrap();
+                at(dir.path().join(name), seconds);
+            }
+        };
+        fs::create_dir(from.path().join("sub")).unwrap();
+        fs::create_dir(to.path().join("sub")).unwrap();
+        fs::create_dir(from.path().join("fresh")).unwrap();
+        fs::write(from.path().join("fresh/inside.txt"), b"12345").unwrap();
+        fs::write(from.path().join("new.txt"), b"123").unwrap();
+        fs::write(to.path().join("only-there.txt"), b"x").unwrap();
+        both("same.txt", ("equal", 1000), ("equal", 1000));
+        both("sub/behind.txt", ("newer!", 2000), ("old", 1000));
+        both("cut-short.txt", ("whole file", 1000), ("who", 1000));
+        both("ahead.txt", ("old", 1000), ("changed there", 2000));
+
+        let (found, entries) = compare(&local(from.path()), &local(to.path())).unwrap();
+        let expected = Comparison {
+            new: 2,
+            outdated: 2,
+            same: 1,
+            newer_there: 1,
+            only_there: 1,
+            bytes: 5 + 3 + 6 + 10,
+        };
+        assert_eq!(found, expected);
+        assert_eq!(found.to_send(), 4);
+
+        let update = Transfer {
+            from: local(from.path()),
+            entries,
+            to: local(to.path()),
+            existing: Existing::Outdated,
+            resume: false,
+        };
+        let tracker = Tracker::default();
+        run(&Job::Copy(update), &tracker).unwrap();
+        assert_eq!((tracker.state().done, tracker.state().bytes), (4, 24));
+        assert_eq!(text(to.path().join("sub/behind.txt")), "newer!");
+        assert_eq!(text(to.path().join("cut-short.txt")), "whole file");
+        assert_eq!(text(to.path().join("ahead.txt")), "changed there");
+        assert_eq!(text(to.path().join("only-there.txt")), "x");
+
+        let (after, _) = compare(&local(from.path()), &local(to.path())).unwrap();
+        assert_eq!(after.to_send(), 0);
     }
 
     #[test]

@@ -26,6 +26,7 @@ to change, green for a file that can be run, and orange for what is selected.
 | Ctrl+A | Select all |
 | Escape, a click under the last row | Select nothing |
 | Ctrl+R | Read the folder again |
+| Ctrl+S | Compare the folder with the other pane's and bring that one up to date |
 | Ctrl+H, the Hidden switch at the top right | Leave hidden entries (a name that begins with a dot) out of the lists, or show them again |
 | Ctrl+L, a click on the path | Type the path of the folder to show; Enter goes there, Escape leaves it |
 | F3 | View the file: text, raw characters or hex (1, 2, 3 switch) |
@@ -60,6 +61,13 @@ A copy or a move that fails half way, as when a server drops the line, offers to
 again, and a copy that stopped in the queue has a Retry button. Either goes on from
 where it stopped: a file that is at the target with the size of the one that comes, and
 not older than it, went over the first time and is not sent again.
+
+Ctrl+S compares the active pane's folder with the other pane's, all the way down, and
+says how many files are not there yet, how many are older or cut short there, and how
+many are the same. Synchronise then copies only the first two kinds. It goes one way,
+from the active pane to the other, and takes nothing away: a file that is newer at the
+target, or only there, is left alone. To bring both up to date, do it from each side.
+Hidden files are compared and copied too, whatever the Hidden switch says.
 
 ## FTP
 

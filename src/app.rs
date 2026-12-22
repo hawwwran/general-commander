@@ -104,6 +104,14 @@ pub enum Message {
     /// A file was made in that folder, or was found there, for the editor to open.
     Made(Side, Location, Result<OsString, String>),
     JobDone(Result<(), String>),
+    /// The folder of that side was compared with the other side's: both as they were
+    /// then, what was found, and the entries of the first to bring the second up to
+    /// date with.
+    Compared(
+        Side,
+        [Location; 2],
+        Result<(ops::Comparison, Vec<Entry>), String>,
+    ),
     /// What to do with the file the running job asks about.
     Clash(Existing),
     ClashForRest(bool),
@@ -477,6 +485,7 @@ impl App {
                 Task::none()
             }
             Message::JobDone(done) => self.job_done(done),
+            Message::Compared(side, compared, found) => self.compared(side, compared, found),
             Message::Clash(existing) => {
                 if let Some(Modal::Working(working)) = &self.modal {
                     working.tracker.answer(existing, working.for_rest);
@@ -635,6 +644,7 @@ impl App {
                 self.show_hidden(!self.panes[0].shows_hidden());
                 return Task::none();
             }
+            Key::Character("s" | "S") if modifiers.command() => return self.compare(),
             Key::Character("r" | "R") if modifiers.command() => pane::Message::Reload,
             Key::Character("l" | "L") if modifiers.command() => pane::Message::EditPath,
             Key::Character("f" | "F") if modifiers.command() => return self.ask_connect(),
@@ -1072,6 +1082,98 @@ impl App {
     fn ask_new_folder(&mut self) -> Task<Message> {
         let dialog = Dialog::input("New folder", "Name of the folder", String::new(), "Create");
         self.ask(dialog, Pending::NewFolder(self.active))
+    }
+
+    /// Ctrl+S: how the active pane's folder stands against the other pane's, to bring
+    /// that one up to date. The answer comes when both are read through.
+    fn compare(&mut self) -> Task<Message> {
+        let side = self.active;
+        let from = self.panes[side.index()].current().location().clone();
+        let to = self.panes[side.other().index()]
+            .current()
+            .location()
+            .clone();
+        let nothing = Transfer {
+            from: from.clone(),
+            entries: Vec::new(),
+            to: to.clone(),
+            existing: Existing::Outdated,
+            resume: false,
+        };
+        let pane = self.panes[side.index()].current_mut();
+        if let Some(why) = nothing.refusal() {
+            pane.notify(why.to_owned());
+            return Task::none();
+        }
+        pane.inform("Comparing with the other pane".to_owned());
+        let compared = [from.clone(), to.clone()];
+        Task::perform(
+            fs::off_thread(move || ops::compare(&from, &to)),
+            move |found| Message::Compared(side, compared.clone(), found),
+        )
+    }
+
+    fn compared(
+        &mut self,
+        side: Side,
+        [from, to]: [Location; 2],
+        found: Result<(ops::Comparison, Vec<Entry>), String>,
+    ) -> Task<Message> {
+        let shows = |tabs: &Tabs, location: &Location| {
+            tabs.current().location().title() == location.title()
+        };
+        // The answer is to what the panes showed. Where they show something else by
+        // now, or something else is asked, it is no longer wanted.
+        let wanted = shows(&self.panes[side.index()], &from)
+            && shows(&self.panes[side.other().index()], &to)
+            && self.modal.is_none();
+        if !wanted {
+            return Task::none();
+        }
+        let pane = self.panes[side.index()].current_mut();
+        let (found, entries) = match found {
+            Ok(found) => found,
+            Err(err) => {
+                pane.notify(err);
+                return Task::none();
+            }
+        };
+        pane.clear_notice();
+        let count = |count: u64, what: &str| format!("{}: {}", what, pane::grouped(count));
+        let mut lines = vec![
+            format!("{}  against", from.title()),
+            to.title(),
+            count(found.new, "Not there yet"),
+            count(found.outdated, "Older or cut short there"),
+            count(found.same, "The same"),
+        ];
+        if found.newer_there > 0 {
+            lines.push(count(found.newer_there, "Newer there, left alone"));
+        }
+        if found.only_there > 0 {
+            lines.push(count(found.only_there, "Only there, left alone"));
+        }
+        let transfer = Transfer {
+            from,
+            entries,
+            to,
+            existing: Existing::Outdated,
+            resume: false,
+        };
+        if found.to_send() == 0 {
+            lines.push("Nothing to bring over.".to_owned());
+            return self.ask(
+                Dialog::confirm("Compare", lines, &[], 0),
+                Pending::Jobs(vec![]),
+            );
+        }
+        lines.push(format!(
+            "To copy: {}, {} bytes",
+            pane::grouped(found.to_send()),
+            pane::grouped(found.bytes)
+        ));
+        let dialog = Dialog::confirm("Compare", lines, &["Synchronise"], 0);
+        self.ask(dialog, Pending::Jobs(vec![Job::Copy(transfer)]))
     }
 
     /// Shift+F4: the name of a file to make and open in the editor.

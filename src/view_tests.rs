@@ -1028,3 +1028,63 @@ fn a_copy_that_failed_offers_to_go_on_and_one_the_user_stopped_does_not() {
     let _ = app.update(Message::JobDone(Err(ops::CANCELLED.into())));
     assert!(screen(&app).find("It stopped").is_err());
 }
+
+#[test]
+fn ctrl_s_compares_the_folders_and_offers_to_bring_the_other_up_to_date() {
+    let (left, right) = (TestDir::new(), TestDir::new());
+    fs::write(left.path().join("new.txt"), b"12345").unwrap();
+    fs::write(left.path().join("same.txt"), b"same").unwrap();
+    fs::copy(left.path().join("same.txt"), right.path().join("same.txt")).unwrap();
+    fs::write(right.path().join("extra.txt"), b"x").unwrap();
+    let mut app = app(&left, &right);
+    let sides = [
+        Location::local(left.path().to_owned()),
+        Location::local(right.path().to_owned()),
+    ];
+    let compared = |app: &mut App| {
+        let found = ops::compare(&sides[0], &sides[1]).map_err(|err| err.to_string());
+        let _ = app.update(Message::Compared(Side::Left, sides.clone(), found));
+    };
+
+    ctrl(&mut app, "s");
+    assert!(screen(&app).find("Comparing with the other pane").is_ok());
+    compared(&mut app);
+    keep(&app, "compare");
+    {
+        let mut ui = screen(&app);
+        assert!(ui.find("Not there yet: 1").is_ok());
+        assert!(ui.find("The same: 1").is_ok());
+        assert!(ui.find("Only there, left alone: 1").is_ok());
+        assert!(ui.find("To copy: 1, 5 bytes").is_ok());
+    }
+    key(&mut app, Named::Enter);
+    let tracker = app.job_tracker().expect("the copy has started");
+    let (_, entries) = ops::compare(&sides[0], &sides[1]).unwrap();
+    let update = Transfer {
+        from: sides[0].clone(),
+        entries,
+        to: sides[1].clone(),
+        existing: Existing::Outdated,
+        resume: false,
+    };
+    let done = ops::run(&Job::Copy(update), &tracker).map_err(|err| err.to_string());
+    let _ = app.update(Message::JobDone(done));
+    assert_eq!(fs::read(right.path().join("new.txt")).unwrap(), b"12345");
+
+    // Nothing is left to bring over: the dialog only says so.
+    compared(&mut app);
+    {
+        let mut ui = screen(&app);
+        assert!(ui.find("Nothing to bring over.").is_ok());
+        assert!(ui.find("Synchronise").is_err());
+    }
+    key(&mut app, Named::Enter);
+    assert!(app.job_tracker().is_none());
+    assert!(screen(&app).find("Nothing to bring over.").is_err());
+
+    // An answer that comes when the pane shows another folder is dropped.
+    key(&mut app, Named::Enter);
+    listed(&mut app, Side::Left, 3, &sides[0].parent().unwrap());
+    compared(&mut app);
+    assert!(screen(&app).find("Compare").is_err());
+}

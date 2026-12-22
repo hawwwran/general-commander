@@ -268,6 +268,10 @@ impl Pane {
         self.notice = Some(Notice { text, failed: true });
     }
 
+    pub fn clear_notice(&mut self) {
+        self.notice = None;
+    }
+
     /// Says under the list what was done.
     pub fn inform(&mut self, text: String) {
         self.notice = Some(Notice {
