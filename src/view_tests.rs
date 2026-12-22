@@ -278,7 +278,9 @@ fn ctrl_f_connects_a_pane_to_a_server_and_ctrl_d_brings_it_back() {
     let netrc = home.path().join("netrc");
     fs::write(
         &netrc,
-        "machine 127.0.0.1 login user password secret\nmachine files.example.org login bob\n",
+        "machine 127.0.0.1 login user password secret\n\
+         machine files.example.org login bob\n\
+         machine files.example.org login carol\n",
     )
     .unwrap();
     let mut app = app(&left, &right).reading_netrc(netrc);
@@ -287,7 +289,7 @@ fn ctrl_f_connects_a_pane_to_a_server_and_ctrl_d_brings_it_back() {
     keep(&app, "connect");
     {
         let mut ui = screen(&app);
-        for text in ["Connect to FTP", "127.0.0.1", "files.example.org"] {
+        for text in ["Connect to FTP", "127.0.0.1", "user", "bob", "carol"] {
             assert!(ui.find(text).is_ok(), "{text} is not in the dialog");
         }
     }

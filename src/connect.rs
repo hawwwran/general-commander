@@ -21,7 +21,7 @@ pub struct Plan {
 /// `typed` is `host`, `user@host`, `host:port` or an `ftp://` address with any of them.
 pub fn plan(typed: &str, netrc: &Netrc) -> Result<Plan, &'static str> {
     let target = Target::parse(typed)?;
-    let known = netrc.login(&target.host);
+    let known = netrc.login(&target.host, target.user.as_deref());
     let user = target
         .user
         .or_else(|| known.and_then(|login| login.user.clone()))
@@ -189,6 +189,23 @@ mod tests {
         let stranger = plan("else.example.org", &netrc).unwrap();
         assert_eq!(stranger.account.user, ANONYMOUS);
         assert!(!stranger.needs_password);
+    }
+
+    #[test]
+    fn each_user_of_a_machine_gets_their_own_password() {
+        let netrc = Netrc::parse(
+            "machine ftp.example.org login alice password one\n\
+             machine ftp.example.org login bob password two\n",
+        );
+        let second = plan("bob@ftp.example.org", &netrc).unwrap();
+        assert_eq!(
+            (
+                second.account.user.as_str(),
+                second.account.password.as_str()
+            ),
+            ("bob", "two")
+        );
+        assert!(!second.needs_password);
     }
 
     #[test]

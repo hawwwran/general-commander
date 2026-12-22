@@ -747,7 +747,7 @@ impl App {
             String::new(),
             "Connect",
         )
-        .with_choices(netrc.machines().map(str::to_owned).collect());
+        .with_choices(netrc.logins().map(server_choice).collect());
         self.ask(dialog, Pending::Connect(self.active, netrc))
     }
 
@@ -1106,6 +1106,19 @@ fn bar<'a>() -> Element<'a, Message> {
 }
 
 /// `"notes.txt"` for one entry, `3 items` for more.
+/// A login of `.netrc` as a choice of the connect dialog: picking it gives the address
+/// that names its user, so that the machine's other logins are not taken for it.
+fn server_choice((machine, user): (&str, Option<&str>)) -> dialog::Choice {
+    dialog::Choice {
+        input: match user {
+            Some(user) => format!("{user}@{machine}"),
+            None => machine.to_owned(),
+        },
+        name: machine.to_owned(),
+        detail: user.unwrap_or_default().to_owned(),
+    }
+}
+
 fn described(entries: &[Entry]) -> String {
     match entries {
         [entry] => format!("\"{}\"", entry.name.display()),

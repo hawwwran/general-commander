@@ -90,17 +90,25 @@ impl Netrc {
         }
     }
 
-    /// The machines that have an entry, in the order of the file.
-    pub fn machines(&self) -> impl Iterator<Item = &str> {
-        self.machines.iter().map(|(machine, _)| machine.as_str())
-    }
-
-    /// The first entry of the machine, else the `default` one.
-    pub fn login(&self, machine: &str) -> Option<&Login> {
+    /// The entries of machines, each with its user if it names one, in the order of
+    /// the file. A machine may have several, one for each user.
+    pub fn logins(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
         self.machines
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(machine))
-            .map(|(_, login)| login)
+            .map(|(machine, login)| (machine.as_str(), login.user.as_deref()))
+    }
+
+    /// The machine's entry for `user`; without one, or without a user asked for, the
+    /// machine's first entry, else the `default` one.
+    pub fn login(&self, machine: &str, user: Option<&str>) -> Option<&Login> {
+        let of_machine = || {
+            self.machines
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(machine))
+                .map(|(_, login)| login)
+        };
+        user.and_then(|user| of_machine().find(|login| login.user.as_deref() == Some(user)))
+            .or_else(|| of_machine().next())
             .or(self.default.as_ref())
     }
 }
@@ -166,12 +174,15 @@ mod tests {
              machine files.example.org\n  login bob\n  password hunter2\n",
         );
         assert_eq!(
-            netrc.machines().collect::<Vec<_>>(),
+            netrc
+                .logins()
+                .map(|(machine, _)| machine)
+                .collect::<Vec<_>>(),
             ["ftp.example.org", "files.example.org"]
         );
-        assert!(netrc.login("FTP.example.org") == Some(&login("alice", "s3cret")));
-        assert!(netrc.login("files.example.org") == Some(&login("bob", "hunter2")));
-        assert!(netrc.login("other.example.org").is_none());
+        assert!(netrc.login("FTP.example.org", None) == Some(&login("alice", "s3cret")));
+        assert!(netrc.login("files.example.org", None) == Some(&login("bob", "hunter2")));
+        assert!(netrc.login("other.example.org", None).is_none());
     }
 
     #[test]
@@ -180,9 +191,9 @@ mod tests {
             "machine ftp.example.org login alice password one\n\
              default login anonymous password guest\n",
         );
-        assert!(netrc.login("other.example.org") == Some(&login("anonymous", "guest")));
-        assert!(netrc.login("ftp.example.org") == Some(&login("alice", "one")));
-        assert_eq!(netrc.machines().count(), 1);
+        assert!(netrc.login("other.example.org", None) == Some(&login("anonymous", "guest")));
+        assert!(netrc.login("ftp.example.org", None) == Some(&login("alice", "one")));
+        assert_eq!(netrc.logins().count(), 1);
     }
 
     #[test]
@@ -193,9 +204,11 @@ mod tests {
              machine b.example.org login bob password #hash\\ and\\ space # not a comment\n\
              machine c.example.org login carol # no password here\n",
         );
-        assert!(netrc.login("a.example.org") == Some(&login("first last", "with \"quote\" in")));
-        assert!(netrc.login("b.example.org") == Some(&login("bob", "#hash and space")));
-        let carol = netrc.login("c.example.org").unwrap();
+        assert!(
+            netrc.login("a.example.org", None) == Some(&login("first last", "with \"quote\" in"))
+        );
+        assert!(netrc.login("b.example.org", None) == Some(&login("bob", "#hash and space")));
+        let carol = netrc.login("c.example.org", None).unwrap();
         assert!(carol.user.as_deref() == Some("carol") && carol.password.is_none());
     }
 
@@ -207,18 +220,41 @@ mod tests {
              machine b.example.org login bob password two\n",
         );
         assert_eq!(
-            netrc.machines().collect::<Vec<_>>(),
+            netrc
+                .logins()
+                .map(|(machine, _)| machine)
+                .collect::<Vec<_>>(),
             ["a.example.org", "b.example.org"]
         );
-        assert!(netrc.login("a.example.org") == Some(&login("alice", "one")));
+        assert!(netrc.login("a.example.org", None) == Some(&login("alice", "one")));
+    }
+
+    #[test]
+    fn a_machine_has_an_entry_for_each_of_its_users() {
+        let netrc = Netrc::parse(
+            "machine ftp.example.org login alice password one\n\
+             machine ftp.example.org login bob password two\n\
+             machine files.example.org\n",
+        );
+        assert_eq!(
+            netrc.logins().collect::<Vec<_>>(),
+            [
+                ("ftp.example.org", Some("alice")),
+                ("ftp.example.org", Some("bob")),
+                ("files.example.org", None),
+            ]
+        );
+        assert!(netrc.login("ftp.example.org", Some("bob")) == Some(&login("bob", "two")));
+        assert!(netrc.login("ftp.example.org", None) == Some(&login("alice", "one")));
+        assert!(netrc.login("ftp.example.org", Some("carol")) == Some(&login("alice", "one")));
     }
 
     #[test]
     fn nothing_and_nonsense_give_no_machines() {
-        assert_eq!(Netrc::parse("").machines().count(), 0);
+        assert_eq!(Netrc::parse("").logins().count(), 0);
         assert_eq!(
             Netrc::parse("login alice password x machine")
-                .machines()
+                .logins()
                 .count(),
             0
         );

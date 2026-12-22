@@ -247,7 +247,11 @@ pub fn choice(theme: &Theme, status: button::Status, picked: bool) -> button::St
     button::Style {
         background: background.map(Into::into),
         text_color: colors.text,
-        border: rounded(6.0),
+        border: Border {
+            color: if picked { colors.edge } else { colors.line },
+            width: 1.0,
+            radius: 8.0.into(),
+        },
         ..button::Style::default()
     }
 }

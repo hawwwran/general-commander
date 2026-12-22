@@ -3,11 +3,12 @@
 //! tells which button was chosen.
 //!
 //! A field can come with choices: the ones that hold what is typed are listed under it,
-//! and Up and Down pick one in place of the typed text.
+//! a card each, and Up and Down pick one in place of the typed text.
 
+use iced::alignment::Vertical;
 use iced::keyboard::{Key, key::Named};
 use iced::widget::{button, column, container, row, text, text_input};
-use iced::{Element, Length, Task};
+use iced::{Element, Length, Task, Theme};
 
 use crate::theme;
 use crate::ui::{here, plain};
@@ -26,6 +27,16 @@ pub enum Message {
     Picked(usize),
 }
 
+/// What a field can be filled with in one go.
+#[derive(Debug, Clone)]
+pub struct Choice {
+    /// What the field is taken to hold when the choice is picked.
+    pub input: String,
+    pub name: String,
+    /// What tells the choice from others of the same name, shown beside it.
+    pub detail: String,
+}
+
 pub enum Outcome {
     Open,
     Cancelled,
@@ -42,7 +53,7 @@ pub struct Dialog {
     input: Option<String>,
     /// The field shows dots for what is typed.
     secret: bool,
-    choices: Vec<String>,
+    choices: Vec<Choice>,
     /// The listed choice that Up and Down are on.
     picked: Option<usize>,
     buttons: Vec<&'static str>,
@@ -93,19 +104,19 @@ impl Dialog {
         }
     }
 
-    pub fn with_choices(mut self, choices: Vec<String>) -> Self {
+    pub fn with_choices(mut self, choices: Vec<Choice>) -> Self {
         self.choices = choices;
         self
     }
 
     /// The choices that hold what is typed, whatever its case.
-    fn listed(&self) -> Vec<&str> {
+    fn listed(&self) -> Vec<&Choice> {
         let typed = self.input.as_deref().unwrap_or_default().to_lowercase();
+        let holds = |text: &str| text.to_lowercase().contains(typed.trim());
         self.choices
             .iter()
-            .filter(|choice| choice.to_lowercase().contains(typed.trim()))
+            .filter(|choice| holds(&choice.name) || holds(&choice.detail))
             .take(CHOICES)
-            .map(String::as_str)
             .collect()
     }
 
@@ -168,7 +179,9 @@ impl Dialog {
             let picked = self.picked.and_then(|at| self.listed().get(at).copied());
             Outcome::Chosen {
                 button,
-                input: picked.map(str::to_owned).or_else(|| self.input.clone()),
+                input: picked
+                    .map(|choice| choice.input.clone())
+                    .or_else(|| self.input.clone()),
             }
         }
     }
@@ -196,15 +209,23 @@ impl Dialog {
         if !listed.is_empty() {
             let choices = listed.into_iter().enumerate().map(|(index, choice)| {
                 let picked = self.picked == Some(index);
+                let name = container(plain(choice.name.as_str()))
+                    .width(Length::Fill)
+                    .clip(true);
+                let detail = plain(choice.detail.as_str())
+                    .size(12)
+                    .style(|theme: &Theme| text::Style {
+                        color: Some(theme::muted(theme)),
+                    });
                 here(
-                    button(plain(choice))
+                    button(row![name, detail].spacing(12).align_y(Vertical::Center))
                         .width(Length::Fill)
-                        .padding([4.0, 8.0])
+                        .padding([5.0, 10.0])
                         .style(move |theme, status| theme::choice(theme, status, picked))
                         .on_press(Message::Picked(index)),
                 )
             });
-            body = body.push(column(choices));
+            body = body.push(column(choices).spacing(4));
         }
         let buttons = row(self.buttons.iter().enumerate().map(|(index, label)| {
             here(
@@ -273,7 +294,15 @@ mod tests {
 
     #[test]
     fn a_choice_is_picked_with_the_arrows_and_typing_narrows_the_list() {
-        let choices = vec!["ftp.example.org".to_owned(), "files.example.org".to_owned()];
+        let choice = |name: &str, user: &str| Choice {
+            input: format!("{user}@{name}"),
+            name: name.to_owned(),
+            detail: user.to_owned(),
+        };
+        let choices = vec![
+            choice("ftp.example.org", "alice"),
+            choice("files.example.org", "bob"),
+        ];
         let mut dialog =
             Dialog::input("Connect", "Server", String::new(), "Connect").with_choices(choices);
         key(&mut dialog, Named::ArrowDown);
@@ -282,10 +311,16 @@ mod tests {
         let Outcome::Chosen { input, .. } = dialog.update(Message::Submitted) else {
             panic!("Enter chooses");
         };
-        assert_eq!(input.as_deref(), Some("files.example.org"));
+        assert_eq!(input.as_deref(), Some("bob@files.example.org"));
 
+        let names = |dialog: &Dialog| -> Vec<String> {
+            let listed = dialog.listed();
+            listed.iter().map(|choice| choice.name.clone()).collect()
+        };
+        dialog.update(Message::Typed("BOB".into()));
+        assert_eq!(names(&dialog), ["files.example.org"], "by its user");
         dialog.update(Message::Typed("FTP".into()));
-        assert_eq!(dialog.listed(), ["ftp.example.org"]);
+        assert_eq!(names(&dialog), ["ftp.example.org"]);
         let Outcome::Chosen { input, .. } = dialog.update(Message::Submitted) else {
             panic!("Enter chooses");
         };
@@ -301,7 +336,7 @@ mod tests {
         let Outcome::Chosen { input, .. } = dialog.update(Message::Picked(0)) else {
             panic!("a click chooses");
         };
-        assert_eq!(input.as_deref(), Some("ftp.example.org"));
+        assert_eq!(input.as_deref(), Some("alice@ftp.example.org"));
     }
 
     #[test]

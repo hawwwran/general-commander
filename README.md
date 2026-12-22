@@ -32,8 +32,9 @@ Each side has tabs. The window follows the desktop's light or dark setting.
 ## FTP
 
 Ctrl+F asks for a server: `ftp.example.org`, `user@ftp.example.org`, with `:port`, or a
-whole `ftp://` address. The machines of `~/.netrc` (or the file `$NETRC` names) are
-listed to pick from, and the login the address leaves out is taken from there. A password
+whole `ftp://` address. The logins of `~/.netrc` (or the file `$NETRC` names) are
+listed to pick from, a card for each with its machine and user, and the login the
+address leaves out is taken from there. A password
 that nothing gives is asked for. Without any login the app logs in as `anonymous`.
 
 The connection is encrypted with explicit TLS and the server's certificate is checked
