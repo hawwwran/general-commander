@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+<defs>
+  <linearGradient id="ground" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5E8DF7"/><stop offset="1" stop-color="#2A4FC0"/></linearGradient>
+  <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFD766"/><stop offset="1" stop-color="#F5A524"/></linearGradient>
+</defs>
+<rect x="16" y="16" width="480" height="480" rx="112" fill="url(#ground)"/>
+<rect x="80" y="160" width="166" height="264" rx="24" fill="#FFFFFF"/>
+<rect x="266" y="160" width="166" height="264" rx="24" fill="#E4ECFD"/>
+<path d="M104 199a5 5 0 0 1 5-5h7l4 4h8a5 5 0 0 1 5 5v10a5 5 0 0 1-5 5h-19a5 5 0 0 1-5-5z" fill="#F5A524"/>
+<rect x="144" y="201" width="78" height="12" rx="6" fill="#C5D1EE"/>
+<rect x="92" y="237" width="142" height="48" rx="13" fill="#DDE7FC"/>
+<path d="M104 253a5 5 0 0 1 5-5h7l4 4h8a5 5 0 0 1 5 5v10a5 5 0 0 1-5 5h-19a5 5 0 0 1-5-5z" fill="#F5A524"/>
+<rect x="144" y="255" width="78" height="12" rx="6" fill="#3D6DE0"/>
+<path d="M104 307a5 5 0 0 1 5-5h7l4 4h8a5 5 0 0 1 5 5v10a5 5 0 0 1-5 5h-19a5 5 0 0 1-5-5z" fill="#F5A524"/>
+<rect x="144" y="309" width="56" height="12" rx="6" fill="#C5D1EE"/>
+<path d="M104 361a5 5 0 0 1 5-5h7l4 4h8a5 5 0 0 1 5 5v10a5 5 0 0 1-5 5h-19a5 5 0 0 1-5-5z" fill="#F5A524"/>
+<rect x="144" y="363" width="78" height="12" rx="6" fill="#C5D1EE"/>
+<path d="M290 199a5 5 0 0 1 5-5h7l4 4h8a5 5 0 0 1 5 5v10a5 5 0 0 1-5 5h-19a5 5 0 0 1-5-5z" fill="#8FA8E6"/>
+<rect x="330" y="201" width="78" height="12" rx="6" fill="#BCC9EA"/>
+<path d="M290 253a5 5 0 0 1 5-5h7l4 4h8a5 5 0 0 1 5 5v10a5 5 0 0 1-5 5h-19a5 5 0 0 1-5-5z" fill="#8FA8E6"/>
+<rect x="330" y="255" width="78" height="12" rx="6" fill="#BCC9EA"/>
+<path d="M290 307a5 5 0 0 1 5-5h7l4 4h8a5 5 0 0 1 5 5v10a5 5 0 0 1-5 5h-19a5 5 0 0 1-5-5z" fill="#8FA8E6"/>
+<rect x="330" y="309" width="56" height="12" rx="6" fill="#BCC9EA"/>
+<path d="M290 361a5 5 0 0 1 5-5h7l4 4h8a5 5 0 0 1 5 5v10a5 5 0 0 1-5 5h-19a5 5 0 0 1-5-5z" fill="#8FA8E6"/>
+<rect x="330" y="363" width="78" height="12" rx="6" fill="#BCC9EA"/>
+<circle cx="256" cy="122" r="66" fill="#1B2F78" stroke="#FFFFFF" stroke-width="10"/>
+<polygon points="256.0,80.0 266.3,109.8 297.8,110.4 272.7,129.4 281.9,159.6 256.0,141.6 230.1,159.6 239.3,129.4 214.2,110.4 245.7,109.8" fill="url(#gold)"/>
+</svg>
