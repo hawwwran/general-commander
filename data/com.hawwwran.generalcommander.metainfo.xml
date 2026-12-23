@@ -45,5 +45,32 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.1.0" date="2026-12-23">
+      <description>
+        <ul>
+          <li>Browse servers over SFTP: enter an <code>sftp://</code> address and log in with a password, an SSH agent or a key file; an unknown host key is shown for you to accept before anything is sent.</li>
+          <li>Pick FTP logins from <code>.netrc</code>, with a separate card for each user on the same machine.</li>
+          <li>Open zip and tar archives (plain, gzip, bzip2, xz, zstd) like folders with Enter, and view files in them or copy them out.</li>
+          <li>Copy files into archives, and delete, rename and make folders in them; some archives, such as zstd tars, are read-only.</li>
+          <li>Run a copy, move or deletion in the background by pressing F2 when asked to confirm it; jobs run one at a time in a queue with its own window.</li>
+          <li>Choose what happens to files that already exist at the target: overwrite all, overwrite only older ones, keep both, skip, or ask for each file.</li>
+          <li>Retry a copy or move that failed partway, without sending the files that already got across again.</li>
+          <li>Compare the folders in the two panes with Ctrl+S and copy missing and outdated files to the other one; nothing is deleted.</li>
+          <li>Find files below the current folder with Alt+F7, by name, by a pattern with <code>*</code> and <code>?</code>, or, on the local disk, by the text inside.</li>
+          <li>Right-click, or press the Menu key, for a menu of what can be done with the file, folder or selection, including extracting archives.</li>
+          <li>Copy and paste files with Ctrl+C and Ctrl+V; files copied in GNOME Files can be pasted here, but not the other way round.</li>
+          <li>Create a file with Shift+F4 and open it in your editor.</li>
+          <li>Change permissions with Ctrl+P by typing them as digits, such as 644 or 755, also on FTP servers that support it.</li>
+          <li>Type part of a name to jump to it in the list, then use Up and Down to move between matches.</li>
+          <li>Select files with Ctrl+click, Shift+click, Shift with the cursor keys, or Ctrl+A.</li>
+          <li>Sort the list by clicking a column title, and click again to reverse the order.</li>
+          <li>Show or hide hidden files with Ctrl+H or the Hidden switch.</li>
+          <li>Click the path or press Ctrl+L to type a folder to go to, or copy the path with the button beside it.</li>
+          <li>Tabs on both sides are restored at the next start; a tab that was on a server reopens on the local folder it came from.</li>
+          <li>Files show the icon for their type from your GNOME icon theme, and name colours mark hidden files, files you cannot change and programs.</li>
+          <li>Available as a Flatpak, which opens files, programs and your editor on the desktop, outside the sandbox.</li>
+        </ul>
+      </description>
+    </release>
   </releases>
 </component>
