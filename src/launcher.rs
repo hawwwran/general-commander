@@ -5,8 +5,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
 
+use crate::host;
 use crate::spawn;
 
 /// Blocks until the desktop has taken the file; a program it starts is not waited for.
@@ -34,10 +34,11 @@ pub fn is_program(path: &Path) -> bool {
 }
 
 fn run(path: &Path) -> io::Result<()> {
-    let mut command = Command::new(path);
-    if let Some(dir) = path.parent() {
-        command.current_dir(dir);
-    }
+    let path = host::named(path);
+    let command = match path.parent() {
+        Some(dir) => host::command_in(&path, dir),
+        None => host::command(&path),
+    };
     spawn::detached(command)
 }
 
@@ -66,7 +67,7 @@ fn address(path: &Path) -> String {
 /// folder, which is shown itself.
 pub fn show_in_files(path: &Path, marked: bool) -> io::Result<()> {
     let method = if marked { "ShowItems" } else { "ShowFolders" };
-    let mut command = Command::new("dbus-send");
+    let mut command = host::command("dbus-send");
     command.args([
         "--session",
         "--print-reply",
@@ -75,14 +76,14 @@ pub fn show_in_files(path: &Path, marked: bool) -> io::Result<()> {
         "/org/freedesktop/FileManager1",
     ]);
     command.arg(format!("org.freedesktop.FileManager1.{method}"));
-    command.arg(format!("array:string:{}", address(path)));
+    command.arg(format!("array:string:{}", address(&host::named(path))));
     command.arg("string:");
     spawn::checked(command).map(drop)
 }
 
 fn open_with_default(path: &Path) -> io::Result<()> {
-    let mut command = Command::new("gio");
-    command.arg("open").arg(path);
+    let mut command = host::command("gio");
+    command.arg("open").arg(host::named(path));
     spawn::checked(command).map(drop)
 }
 

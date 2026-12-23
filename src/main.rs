@@ -10,6 +10,7 @@ mod edits;
 mod filetype;
 mod find;
 mod fs;
+mod host;
 mod icon;
 mod icontheme;
 mod launcher;

@@ -13,12 +13,12 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use iced::widget::image::Handle;
 
 use crate::fs::{Entry, Location};
+use crate::host;
 use crate::icontheme::{self, IconTheme};
 use crate::mime::{self, Types};
 use crate::spawn;
@@ -46,15 +46,16 @@ impl Desktop {
     }
 
     fn of_user() -> Self {
-        let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
         let home = std::env::home_dir();
-        let own = set("XDG_DATA_HOME")
+        let own = host::env("XDG_DATA_HOME")
             .map(PathBuf::from)
             .or_else(|| home.map(|home| home.join(".local/share")));
-        let shared = set("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+        let shared =
+            host::env("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
         let data: Vec<PathBuf> = own
             .into_iter()
             .chain(std::env::split_paths(&shared))
+            .map(|dir| host::seen(&dir))
             .collect();
         Self::at(&data, &theme_name())
     }
@@ -79,7 +80,7 @@ impl Desktop {
 /// The icon theme GNOME is set to. Asked of `gsettings`, which the desktops that
 /// follow GNOME's settings have.
 fn theme_name() -> String {
-    let mut ask = Command::new("gsettings");
+    let mut ask = host::command("gsettings");
     ask.args(["get", "org.gnome.desktop.interface", "icon-theme"]);
     let said = spawn::checked(ask).unwrap_or_default();
     let name = String::from_utf8_lossy(&said)
@@ -183,6 +184,8 @@ pub fn picture(entry: Option<&Entry>) -> Option<Handle> {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
     use crate::fs::{Backend, local::Local};
     use crate::testdir::TestDir;

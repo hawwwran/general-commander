@@ -4,10 +4,10 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 use super::{Backend, Entry, Progress, pump};
+use crate::host;
 use crate::spawn;
 
 /// Paths handed to one `gio trash`, well under the limit of a command line.
@@ -95,7 +95,7 @@ impl Backend for Local {
 
     fn trash(&self, paths: &[PathBuf]) -> io::Result<()> {
         for batch in paths.chunks(TRASH_AT_ONCE) {
-            let mut command = Command::new("gio");
+            let mut command = host::command("gio");
             command.arg("trash").args(batch);
             spawn::checked(command)?;
         }

@@ -7,9 +7,9 @@
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::config;
+use crate::host;
 use crate::spawn;
 
 /// Returns once the editor is started; it is not waited for.
@@ -19,13 +19,16 @@ pub fn open(path: &Path) -> io::Result<()> {
         let Some(program) = words.next() else {
             return Err(io::Error::other("The editor that is set is empty"));
         };
-        let mut command = Command::new(program);
-        command.args(words).arg(path);
+        let mut command = host::command(program);
+        command.args(words).arg(host::named(path));
         return spawn::detached(command);
     }
     let desktop_file = default_text_editor()?;
-    let mut command = Command::new("gio");
-    command.arg("launch").arg(desktop_file).arg(path);
+    let mut command = host::command("gio");
+    command
+        .arg("launch")
+        .arg(desktop_file)
+        .arg(host::named(path));
     spawn::checked(command).map(drop)
 }
 
@@ -39,7 +42,7 @@ fn chosen() -> Option<String> {
 
 /// The desktop file of the application for `text/plain`.
 fn default_text_editor() -> io::Result<PathBuf> {
-    let mut query = Command::new("xdg-mime");
+    let mut query = host::command("xdg-mime");
     query.args(["query", "default", "text/plain"]);
     let answer = spawn::checked(query)?;
     let id = String::from_utf8_lossy(&answer).trim().to_owned();
@@ -54,22 +57,22 @@ fn default_text_editor() -> io::Result<PathBuf> {
 
 /// Where desktop files are, the user's own first, as the desktop looks them up.
 fn application_dirs() -> Vec<PathBuf> {
-    let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-    let home = set("XDG_DATA_HOME")
+    let home = host::env("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| Some(std::env::home_dir()?.join(".local/share")));
     let shared =
-        set("XDG_DATA_DIRS").unwrap_or_else(|| OsString::from("/usr/local/share:/usr/share"));
+        host::env("XDG_DATA_DIRS").unwrap_or_else(|| OsString::from("/usr/local/share:/usr/share"));
     home.into_iter()
         .chain(std::env::split_paths(&shared))
         .map(|dir| dir.join("applications"))
         .collect()
 }
 
+/// The file as the desktop names it, which is what `gio launch` on it is given.
 fn desktop_file(id: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     dirs.iter()
         .map(|dir| dir.join(id))
-        .find(|file| file.is_file())
+        .find(|file| host::seen(file).is_file())
 }
 
 #[cfg(test)]
