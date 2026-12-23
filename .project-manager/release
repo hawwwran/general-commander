@@ -1,0 +1,389 @@
+#!/usr/bin/env bash
+# Release script for Project Manager: ~/git/project-manager/docs/project-folder.md (spec 1).
+#
+# release: runs the tests, sets the version (Cargo.toml and Cargo.lock, the metainfo's
+#          <release>), commits and tags it, builds the Flatpak and signs it into a clone
+#          of the hwnhub channel, and the dev build, which holds Tasket's widget picker,
+#          into hwnhub-dev beside it; then pushes main and the tag, makes the GitHub
+#          release and pushes the channel.
+# hwnhub:  builds the Flatpak of an existing tag and publishes it to the channel again,
+#          for a release whose channel push failed after the tag was out.
+#
+# scripts/build-flatpak builds in a Flatpak installation of its own, and hwnhub's
+# publish.sh, from a fresh clone of hwnhub in the work folder, signs the build with the
+# channel's key. Modelled on Tasket's release script.
+set -euo pipefail
+
+REPO="hawwwran/general-commander"
+APP_ID="com.hawwwran.generalcommander"
+APP_NAME="General Commander"
+METAINFO="data/$APP_ID.metainfo.xml"
+
+HWNHUB_REPO="hawwwran/hwnhub"
+HWNHUB_URL="https://hawwwran.github.io/hwnhub"
+# The channel's clone borrows this checkout's objects when it is there, and downloads only
+# what it lacks; what the clone checks out still comes from GitHub.
+HWNHUB_LOCAL="$HOME/git/hwnhub"
+# The channel's signing key, by fingerprint; its public half is $HWNHUB_URL/pubkey.gpg.
+HWNHUB_KEY="022A7AF6D8ECA4A0CFA8B9077A0ABB595C41E61B"
+
+# The Flatpak build keeps its private installation (runtime and SDK at the pinned commits)
+# here between releases: the work folder is removed after each one.
+FLATPAK_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/general-commander-release/flatpak"
+
+describe() {
+    cat <<'JSON'
+{
+  "spec": 1,
+  "actions": [
+    {"id": "release", "label": "General Commander",
+     "summary": "Sets the version, tags it, builds the Flatpak, publishes it to the hwnhub channel and makes a GitHub release.",
+     "tag": "v{version}",
+     "notes": true,
+     "dry_run": true,
+     "notes_context": "General Commander is a two-pane file manager for Linux, worked from the keyboard, with tabs, FTP and SFTP, archives shown as folders and a queue for copies in the background. The notes are read by its users, on GitHub and in GNOME Software."},
+    {"id": "hwnhub", "label": "hwnhub channel",
+     "summary": "Builds the Flatpak of an existing tag and publishes it to the hwnhub channel again.",
+     "kind": "publish",
+     "tag": "v{version}",
+     "dry_run": true}
+  ]
+}
+JSON
+}
+
+# The version the channel serves now; nothing when the app is not there yet.
+channel_version() {
+    curl -fsS --max-time 15 "$HWNHUB_URL/apps.json" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    apps = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+print(next((a["version"] for a in apps
+            if a.get("app_id") == sys.argv[1] and a.get("kind", "flatpak") == "flatpak"), ""))' \
+        "$APP_ID" || true
+}
+
+# The version the project's own files carry.
+own_version() {
+    sed -n '/^\[package\]/,/^\[/{s/^version = "\(.*\)"$/\1/p}' Cargo.toml
+}
+
+check_tools() {
+    local tool missing=0
+    for tool in "$@"; do
+        command -v "$tool" >/dev/null 2>&1 || { echo "::fail $tool is not installed"; missing=1; }
+    done
+    [ "$missing" = 0 ] && echo "::ok $* are installed"
+    return "$missing"
+}
+
+check_github() {
+    local repo ready=0
+    if ! gh auth status >/dev/null 2>&1; then
+        echo "::fail Not logged in to GitHub"
+        echo "::hint gh auth login"
+        return 1
+    fi
+    echo "::ok Logged in to GitHub as $(gh api user --jq .login 2>/dev/null)"
+    for repo in "$@"; do
+        if [ "$(gh api "repos/$repo" --jq .permissions.push 2>/dev/null)" = true ]; then
+            echo "::ok Can push to $repo"
+        else
+            echo "::fail No push access to $repo"
+            ready=1
+        fi
+    done
+    return "$ready"
+}
+
+# build-flatpak reads the manifest with PyYAML, under python3 -I: the system's, not one in
+# the user's site-packages.
+check_pyyaml() {
+    if python3 -I -c 'import yaml' 2>/dev/null; then
+        echo "::ok PyYAML is installed"
+    else
+        echo "::fail PyYAML is not installed for the system's python3"
+        echo "::hint sudo apt install python3-yaml"
+        return 1
+    fi
+}
+
+check_hwnhub_key() {
+    if gpg --list-secret-keys "$HWNHUB_KEY" >/dev/null 2>&1; then
+        echo "::ok The hwnhub signing key is in the keyring"
+    else
+        echo "::fail The hwnhub signing key ($HWNHUB_KEY) is not in the GPG keyring"
+        echo "::hint Import the key's backup: gpg --import <file>"
+        return 1
+    fi
+}
+
+check() {
+    local action="${1:-release}" ready=0 current
+    # What scripts/build-flatpak and publish.sh run.
+    check_tools git gh cargo python3 curl flatpak ostree gpg cpio xz || ready=1
+    check_pyyaml || ready=1
+    check_hwnhub_key || ready=1
+    case "$action" in
+        release)
+            check_github "$REPO" "$HWNHUB_REPO" || ready=1
+            current=$(own_version)
+            ;;
+        hwnhub)
+            check_github "$HWNHUB_REPO" || ready=1
+            current=$(channel_version)
+            ;;
+        *) echo "::fail Unknown action: $action"; return 1 ;;
+    esac
+    [ -z "${current:-}" ] || echo "::current $current"
+    return "$ready"
+}
+
+# Sets the version in Cargo.toml and Cargo.lock (cargo build --locked refuses a lock that
+# disagrees) and puts the release with its notes on top of the metainfo's <releases>,
+# where GNOME Software reads "what's new" from.
+bump() {
+    python3 - "$PM_VERSION" "${PM_NOTES_FILE:-}" "$METAINFO" <<'PY'
+import html
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+version, notes_file, metainfo = sys.argv[1:4]
+
+
+def replace(path, pattern, replacement):
+    text = Path(path).read_text()
+    text, found = re.subn(pattern, replacement, text, count=1, flags=re.M)
+    if found != 1:
+        sys.exit(f"{path}: no version line found")
+    Path(path).write_text(text)
+
+
+# The first version line below [package]: the dependencies' versions come later, inline.
+replace("Cargo.toml", r'(^\[package\]\n(?:(?!\[).*\n)*?version = )"[^"]*"$', rf'\1"{version}"')
+replace("Cargo.lock", r'(^name = "general-commander"\nversion = )"[^"]*"$', rf'\1"{version}"')
+
+
+def markup(line):
+    """One Markdown bullet as AppStream markup: `code` stays, links keep their text."""
+    line = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line)
+    line = html.escape(line.replace("**", ""), quote=False)
+    return re.sub(r"`([^`]+)`", r"<code>\1</code>", line)
+
+
+# The notes' bullets; an indented line goes on with the bullet above it, while a blank
+# line, a heading or any other line ends it.
+bullets, open_bullet = [], False
+if notes_file and Path(notes_file).is_file():
+    for line in Path(notes_file).read_text().splitlines():
+        if re.match(r"\s*[-*] ", line):
+            bullets.append(re.sub(r"^\s*[-*] ", "", line).strip())
+            open_bullet = True
+        elif open_bullet and line[:1] in (" ", "\t") and line.strip():
+            bullets[-1] += " " + line.strip()
+        else:
+            open_bullet = False
+
+stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+entry = f'    <release version="{version}" date="{stamp}"'
+if bullets:
+    items = "\n".join(f"          <li>{markup(b)}</li>" for b in bullets)
+    entry += f">\n      <description>\n        <ul>\n{items}\n        </ul>\n      </description>\n    </release>\n"
+else:
+    entry += "/>\n"
+
+text = Path(metainfo).read_text()
+# A release removed and made again: its old entry goes first.
+text = re.sub(rf' *<release version="{re.escape(version)}"[^>]*?(/>|>.*?</release>)\n', "", text, flags=re.S)
+if "<releases>\n" not in text:
+    sys.exit(f"{metainfo}: no <releases> element")
+Path(metainfo).write_text(text.replace("<releases>\n", "<releases>\n" + entry, 1))
+PY
+}
+
+# Commits the version files staged and tags the result. A release removed and made again
+# finds the version set already: no empty commit then.
+commit_and_tag() {
+    git diff --cached --quiet || git commit --quiet -m "Release $PM_TAG"
+    git tag -a "$PM_TAG" -m "$1"
+}
+
+# A fresh clone of the hwnhub channel, which the build is signed into. Nothing
+# leaves the machine until push_channel.
+fetch_channel() {
+    hub="$PM_WORK_DIR/hwnhub"
+    echo "::step Fetching the hwnhub channel"
+    rm -rf "$hub"
+    # No delta search while the borrowed objects are copied: the channel is mostly compressed
+    # builds, and the search doubled the time and memory of the clone (17 s and 1.5 GB).
+    git -c pack.window=0 clone --quiet --reference-if-able "$HWNHUB_LOCAL" --dissociate \
+        "https://github.com/$HWNHUB_REPO.git" "$hub"
+}
+
+# The Flatpak from the clone, signed with the channel's key into the hwnhub clone's
+# gh-pages, then the dev build into hwnhub-dev on the same branch.
+build_into_channel() {
+    echo "::step Building the Flatpak"
+    if ! scripts/build-flatpak --out "$FLATPAK_CACHE" </dev/null; then
+        echo "::fail Building the Flatpak failed; nothing was pushed"
+        exit 1
+    fi
+    echo "::step Signing the Flatpak into the hwnhub channel"
+    publish_build "$PM_WORK_DIR/flatpak-repo" "Publish $APP_ID $PM_VERSION"
+
+    # A tag from before the feature dev-release has no dev build.
+    if ! grep -q '^dev-release = ' Cargo.toml; then
+        echo "::warn $PM_TAG has no feature dev-release: hwnhub-dev gets no build of it"
+        return 0
+    fi
+    echo "::step Building the dev build, which holds Tasket's widget picker"
+    if ! scripts/build-flatpak --dev --out "$FLATPAK_CACHE" </dev/null; then
+        echo "::fail Building the dev build failed; nothing was pushed"
+        exit 1
+    fi
+    echo "::step Signing the dev build into hwnhub-dev"
+    publish_build "$PM_WORK_DIR/flatpak-dev-repo" "Publish $APP_ID $PM_VERSION into hwnhub-dev" --dev
+}
+
+# Copies the stable branch of the build in $FLATPAK_CACHE into an OSTree repo of its own
+# at $1 and has publish.sh sign it into gh-pages, which must then end with the commit $2.
+# The rest are more options of publish.sh.
+publish_build() {
+    local repo="$1" expected="$2" arch
+    shift 2
+    arch=$(flatpak --default-arch)
+    rm -rf "$repo"
+    ostree init --repo="$repo" --mode=archive-z2
+    # pull-local would refuse the build's signature: no remote in $repo names its key.
+    flatpak build-commit-from --no-update-summary --src-repo="$FLATPAK_CACHE/repo" \
+        --src-ref="app/$APP_ID/$arch/stable" "$repo" "app/$APP_ID/$arch/stable" >/dev/null
+    (cd "$PM_WORK_DIR" && "$hub/publish.sh" "$@" \
+        --source-dir "$PM_SOURCE_DIR" --prebuilt-repo "$repo" \
+        --app-id "$APP_ID" --app-name "$APP_NAME" \
+        --version "$PM_VERSION" --gpg-key "$HWNHUB_KEY" </dev/null) || {
+        echo "::fail publish.sh failed; nothing was pushed"
+        exit 1
+    }
+    if [ "$(git -C "$hub" log -1 --format=%s gh-pages 2>/dev/null)" != "$expected" ]; then
+        echo "::fail publish.sh did not commit '$expected' on gh-pages; nothing was pushed"
+        exit 1
+    fi
+}
+
+# A dry run stops here, before anything leaves the machine.
+dry_run_ends() {
+    [ "${PM_DRY_RUN:-}" = 1 ] || return 1
+    echo "::warn Dry run: $PM_TAG was made in the clone and the channel commit in $PM_WORK_DIR; nothing was pushed"
+}
+
+# $1 goes on the failure for a tag that did not go out after the branch did.
+push_main_and_tag() {
+    echo "::step Pushing $PM_DEFAULT_BRANCH and $PM_TAG"
+    if ! git push --quiet origin "HEAD:$PM_DEFAULT_BRANCH"; then
+        echo "::fail Pushing $PM_DEFAULT_BRANCH failed; nothing was pushed"
+        exit 1
+    fi
+    echo "::commit $(git rev-parse HEAD)"
+    if ! git push --quiet origin "$PM_TAG"; then
+        echo "::fail $PM_DEFAULT_BRANCH is pushed but $PM_TAG is not: push the tag from the clone$1"
+        exit 1
+    fi
+}
+
+# Pushes the channel, then waits until GitHub Pages serves the version. $1 says how to
+# publish it again when the push fails.
+push_channel() {
+    echo "::step Pushing the hwnhub channel"
+    if ! git -C "$hub" push --quiet origin gh-pages; then
+        echo "::fail Pushing gh-pages of $HWNHUB_REPO failed. $1"
+        exit 1
+    fi
+    echo "::step Waiting for GitHub Pages to serve $PM_VERSION"
+    for _ in $(seq 36); do
+        [ "$(channel_version)" = "$PM_VERSION" ] && return 0
+        sleep 5
+    done
+    echo "::warn $HWNHUB_URL does not serve $PM_VERSION after 3 minutes; GitHub Pages may be slow:" \
+        "https://github.com/$HWNHUB_REPO/deployments"
+}
+
+run_release() {
+    echo "::step Running the tests"
+    if ! cargo test --locked -j 2 </dev/null; then
+        echo "::fail The tests failed; nothing was changed"
+        exit 1
+    fi
+
+    echo "::step Setting the version to $PM_VERSION"
+    bump
+    git add Cargo.toml Cargo.lock "$METAINFO"
+    commit_and_tag "$APP_NAME $PM_VERSION"
+
+    fetch_channel
+    build_into_channel
+
+    local body="$PM_WORK_DIR/release-body.md"
+    {
+        if [ -s "${PM_NOTES_FILE:-}" ]; then
+            cat "$PM_NOTES_FILE"
+            echo
+        fi
+        echo "## Install"
+        echo
+        echo "From the hwnhub Flatpak channel:"
+        echo
+        echo '```'
+        echo "flatpak install --user $HWNHUB_URL/$APP_ID.flatpakref"
+        echo '```'
+        echo
+        echo "Then start General Commander from the app menu. An installed copy gets new"
+        echo "versions from \`flatpak update\` or GNOME Software."
+        if [ -n "${PM_PREVIOUS_TAG:-}" ]; then
+            printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$REPO" "$PM_PREVIOUS_TAG" "$PM_TAG"
+        fi
+    } >"$body"
+
+    dry_run_ends && return 0
+
+    echo "::point-of-no-return"
+    push_main_and_tag ", then make the release"
+
+    echo "::step Creating the GitHub release"
+    if ! gh release create "$PM_TAG" --repo "$REPO" --title "$APP_NAME $PM_VERSION" --notes-file "$body"; then
+        echo "::fail $PM_TAG is pushed but has no GitHub release, and the channel is not pushed:" \
+            "make the release by hand, then run the 'hwnhub channel' action"
+        exit 1
+    fi
+
+    push_channel "If $PM_TAG is out already, the 'hwnhub channel' action publishes it again"
+    echo "::url $(gh release view "$PM_TAG" --repo "$REPO" --json url --jq .url)"
+}
+
+run_hwnhub() {
+    fetch_channel
+    build_into_channel
+    dry_run_ends && return 0
+    echo "::point-of-no-return"
+    push_channel "Run this action again"
+    echo "::url $HWNHUB_URL/"
+}
+
+run() {
+    : "${PM_VERSION:?}" "${PM_TAG:?}" "${PM_WORK_DIR:?}" "${PM_SOURCE_DIR:?}"
+    case "${1:-}" in
+        release) : "${PM_DEFAULT_BRANCH:?}"; run_release ;;
+        hwnhub) run_hwnhub ;;
+        *) echo "::fail Unknown action: ${1:-}"; exit 2 ;;
+    esac
+}
+
+case "${1:-}" in
+    describe) describe ;;
+    check) check "${2:-}" ;;
+    run) run "${2:-}" ;;
+    *) echo "usage: release describe | check ACTION | run ACTION" >&2; exit 2 ;;
+esac
