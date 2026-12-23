@@ -175,6 +175,24 @@ have no passphrase (one with a passphrase belongs in the agent). When none of th
 in and the server takes passwords, you are asked for one. Keys are never read from
 `.netrc`.
 
+## Installing
+
+From the hwnhub Flatpak channel:
+
+```bash
+flatpak install --user https://hawwwran.github.io/hwnhub/com.hawwwran.generalcommander.flatpakref
+```
+
+`flatpak update` and GNOME Software bring new versions.
+
+A Flatpak runs in a sandbox, and a file manager has to reach out of it. The app sees
+the files of the system where they are, with two exceptions: `/usr` and `/etc` are
+those of the Flatpak runtime, and the system's own are under `/run/host/usr` and
+`/run/host/etc`. What Enter runs, the editor of F4 and the trash are the desktop's:
+they are started outside the sandbox, which the permission to talk to
+`org.freedesktop.Flatpak` allows. The settings file is then
+`~/.var/app/com.hawwwran.generalcommander/config/general-commander/config`.
+
 ## Settings
 
 `~/.config/general-commander/config`, lines of `key = value`:
@@ -203,6 +221,12 @@ entry, so without it the window has none.
 
 `cargo dev` runs a build with Tasket's widget picker, which needs the `hwnhub` registry
 set up in `.cargo/config.toml`.
+
+`scripts/build-flatpak` builds the Flatpak into `target/flatpak/repo`: without network,
+from the crates of `Cargo.lock`, with the runtime and the compiler at the versions
+`com.hawwwran.generalcommander.yaml` pins. `--dev` builds the dev release, which holds
+the picker. `.project-manager/release` is the release itself, run by Project Manager: it
+publishes both builds to the hwnhub channel, the dev one to hwnhub-dev.
 
 Dependencies are pinned and no release younger than 14 days is taken:
 `scripts/check-dependency-age --check-yanked` checks the lock file.

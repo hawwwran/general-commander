@@ -15,6 +15,9 @@ use std::sync::OnceLock;
 
 /// Where the sandbox shows the system's `/usr` and `/etc`.
 const HOST_ROOT: &str = "/run/host";
+/// What the system's Flatpak apps put on the desktop, their launchers among it, and
+/// where the sandbox shows that: the rest of `/var` is not the system's.
+const EXPORTS: (&str, &str) = ("/var/lib/flatpak/exports/share", "/run/host/share");
 
 fn in_sandbox() -> bool {
     static IN_SANDBOX: OnceLock<bool> = OnceLock::new();
@@ -79,9 +82,15 @@ pub fn seen(path: &Path) -> PathBuf {
 }
 
 fn seen_for(path: &Path, sandboxed: bool) -> PathBuf {
+    if !sandboxed {
+        return path.to_owned();
+    }
+    if let Ok(below) = path.strip_prefix(EXPORTS.0) {
+        return Path::new(EXPORTS.1).join(below);
+    }
     let moved = ["/usr", "/etc"].iter().any(|root| path.starts_with(root));
     match path.strip_prefix("/") {
-        Ok(below_root) if sandboxed && moved => Path::new(HOST_ROOT).join(below_root),
+        Ok(below_root) if moved => Path::new(HOST_ROOT).join(below_root),
         _ => path.to_owned(),
     }
 }
@@ -162,6 +171,10 @@ mod tests {
         );
         // A folder whose name only starts the same is not the system's.
         assert_eq!(seen("/usrlocal/x"), Path::new("/usrlocal/x"));
+        assert_eq!(
+            seen("/var/lib/flatpak/exports/share/applications/a.desktop"),
+            Path::new("/run/host/share/applications/a.desktop")
+        );
 
         let named = |path| named_for(Path::new(path), true);
         assert_eq!(named("/run/host/usr/bin/ls"), Path::new("/usr/bin/ls"));

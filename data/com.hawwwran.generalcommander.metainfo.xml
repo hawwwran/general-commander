@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.hawwwran.generalcommander</id>
+  <name>General Commander</name>
+  <summary>A two-pane file manager with FTP</summary>
+
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+
+  <developer id="com.hawwwran">
+    <name>hawwwran</name>
+  </developer>
+
+  <description>
+    <p>
+      General Commander shows two folders side by side and works from the keyboard: F5
+      copies to the other pane, F6 moves, F8 deletes, F3 views a file and F4 opens it
+      in your editor. Each pane has tabs, and the app comes back with the tabs it had.
+    </p>
+    <p>
+      A pane can show a folder on an FTP or SFTP server, with the logins of your
+      .netrc file, and an archive opens like a folder.
+    </p>
+    <ul>
+      <li>FTP over TLS and SFTP, with the server's certificate or key checked</li>
+      <li>Zip and tar archives: browse them, copy out of them and into them</li>
+      <li>Copies, moves and deletions can run in the background, in a queue</li>
+      <li>A viewer for text, raw characters and hex; find files by name or content</li>
+      <li>Compare two folders and bring one up to date</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">com.hawwwran.generalcommander.desktop</launchable>
+
+  <url type="homepage">https://github.com/hawwwran/general-commander</url>
+  <url type="bugtracker">https://github.com/hawwwran/general-commander/issues</url>
+  <url type="vcs-browser">https://github.com/hawwwran/general-commander</url>
+
+  <categories>
+    <category>System</category>
+    <category>FileTools</category>
+    <category>FileManager</category>
+  </categories>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+  </releases>
+</component>

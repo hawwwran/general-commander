@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+#
+# Builds the Flatpak of the app into a local OSTree repository, signed, on the branch
+# stable.
+#
+#   scripts/build-flatpak [--out DIR] [--gpg-homedir DIR --gpg-key ID] [--dev]
+#
+# Without a key, one is made for the run and thrown away; hwnhub's publish.sh signs the
+# build again with the channel's key. The result is DIR/repo (default target/flatpak/repo)
+# and DIR/general-commander.flatpakrepo, which names it and carries the public key.
+# --dev builds the dev release instead, which holds Tasket's widget picker.
+#
+# Everything happens in a Flatpak installation of its own below DIR: the runtime and the
+# SDK at the commits the manifest pins, nothing installed into or taken from the user's or
+# the system's installation. The steps are those of flatpak-builder for this manifest (one
+# module, simple build system, local directories and archives), run with the host's
+# flatpak command: the build itself has no network. Taken from Tasket's
+# scripts/build-flatpak, which works the same way.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+MANIFEST="$ROOT/com.hawwwran.generalcommander.yaml"
+OUT="$ROOT/target/flatpak"
+KEY_HOME=""
+KEY=""
+DEV=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --out) OUT="$(realpath -m "${2:?}")"; shift 2 ;;
+        --gpg-homedir) KEY_HOME="$(realpath "${2:?}")"; shift 2 ;;
+        --gpg-key) KEY="${2:?}"; shift 2 ;;
+        --dev) DEV=1; shift ;;
+        *) sed -n '3,11p' "$0" >&2; exit 2 ;;
+    esac
+done
+if [[ -n "$KEY_HOME" && -z "$KEY" || -z "$KEY_HOME" && -n "$KEY" ]]; then
+    echo "build-flatpak: give --gpg-homedir and --gpg-key together" >&2
+    exit 2
+fi
+
+# The private installation: flatpak reads these instead of ~/.local/share/flatpak,
+# /var/lib/flatpak and /etc/flatpak.
+export FLATPAK_USER_DIR="$OUT/installation"
+export FLATPAK_SYSTEM_DIR="$OUT/no-system-installation"
+export FLATPAK_CONFIG_DIR="$OUT/no-system-config"
+mkdir -p "$FLATPAK_USER_DIR" "$FLATPAK_SYSTEM_DIR" "$FLATPAK_CONFIG_DIR"
+
+field() {
+    python3 -I - "$MANIFEST" "$1" <<'PY'
+import sys, yaml
+
+value = yaml.safe_load(open(sys.argv[1]))
+for key in sys.argv[2].split("."):
+    value = value[int(key)] if isinstance(value, list) else value[key]
+print("\n".join(value) if isinstance(value, list) else value)
+PY
+}
+
+APP="$(field id)"
+ARCH="$(flatpak --default-arch)"
+RUNTIME="$(field runtime)"
+SDK="$(field sdk)"
+BRANCH="$(field runtime-version)"
+
+# Installs `ref` at `commit` into the private installation, from Flathub. Flatpak installs
+# the newest commit of a branch; the older one is deployed over it before anything uses it.
+pinned() {
+    local ref="$1" commit="$2" deployed
+    deployed="$(flatpak --user info --show-commit "$ref" 2>/dev/null || true)"
+    [[ "$deployed" == "$commit" ]] && return
+    flatpak --user remote-add --if-not-exists --from flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+    [[ -n "$deployed" ]] || flatpak --user install --noninteractive --no-related --no-deps flathub "$ref"
+    flatpak --user update --noninteractive --no-related --no-deps --commit="$commit" "$ref"
+    deployed="$(flatpak --user info --show-commit "$ref")"
+    [[ "$deployed" == "$commit" ]] || { echo "build-flatpak: $ref is at $deployed, not $commit" >&2; exit 1; }
+}
+
+echo "== runtime and SDK at the pinned commits"
+pinned "runtime/$RUNTIME/$ARCH/$BRANCH" "$(field runtime-commit)"
+pinned "runtime/$SDK/$ARCH/$BRANCH" "$(field sdk-commit)"
+
+echo "== sources"
+# What git tracks or would track, as it is in the working tree, and only what the build
+# reads: the sources, cargo's configuration, which names the hwnhub registry, the launcher
+# files and the license.
+rm -rf "$OUT/source"
+mkdir -p "$OUT/source"
+(cd "$ROOT" && git ls-files -z --cached --others --exclude-standard -- \
+    Cargo.toml Cargo.lock LICENSE src data .cargo) \
+    | (cd "$ROOT" && while IFS= read -r -d '' file; do if [[ -e "$file" ]]; then printf '%s\0' "$file"; fi; done) \
+    | (cd "$ROOT" && cpio --null --pass-through --make-directories --quiet "$OUT/source")
+# Every crate of the lock file, for all platforms: cargo cannot tell which ones a build
+# will not need. A crate not in the local cache yet is fetched here, at the version
+# Cargo.lock names, never during the build.
+rm -rf "$OUT/vendor"
+# A package of Cargo.lock comes from crates.io or, as Tasket's widget picker does, from
+# the hwnhub registry; both are replaced by vendor/. The lines are read whole first: a
+# grep -q that stops early would fail the pipe under pipefail.
+HWNHUB_INDEX="sparse+https://hawwwran.github.io/hwnhub/cargo/index/"
+foreign="$(grep '^source = "' "$ROOT/Cargo.lock" \
+    | grep -v -e 'registry+https://github.com/rust-lang/crates.io-index' -e "$HWNHUB_INDEX" || true)"
+if [[ -n "$foreign" ]]; then
+    echo "build-flatpak: Cargo.lock has a package from elsewhere than crates.io and hwnhub" >&2
+    exit 1
+fi
+(cd "$ROOT" && cargo vendor --locked --versioned-dirs --quiet "$OUT/vendor" >/dev/null)
+mkdir -p "$OUT/source/.cargo"
+cat >>"$OUT/source/.cargo/config.toml" <<TOML
+
+# Added by scripts/build-flatpak: every crate is in vendor/.
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source."$HWNHUB_INDEX"]
+registry = "$HWNHUB_INDEX"
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+TOML
+
+DOWNLOADS="$OUT/downloads"
+mkdir -p "$DOWNLOADS"
+python3 -I - "$MANIFEST" <<'PY' >"$OUT/archives.tsv"
+import sys, yaml
+
+for source in yaml.safe_load(open(sys.argv[1]))["modules"][0]["sources"]:
+    if source["type"] == "archive":
+        print(source["url"], source["sha256"], source["dest"], sep="\t")
+PY
+# The package is built by the compiler the tests ran with.
+toolchain="$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$ROOT/rust-toolchain.toml")"
+if ! grep -q "/rustc-$toolchain-" "$OUT/archives.tsv"; then
+    echo "build-flatpak: the manifest's Rust archives are not $toolchain, which rust-toolchain.toml names" >&2
+    exit 1
+fi
+
+while IFS=$'\t' read -r url sha256 dest; do
+    file="$DOWNLOADS/$sha256/$(basename "$url")"
+    if [[ ! -f "$file" ]] || ! sha256sum --quiet -c <<<"$sha256  $file" 2>/dev/null; then
+        mkdir -p "$(dirname "$file")"
+        curl -sSfL --retry 3 -o "$file.part" "$url"
+        sha256sum --quiet -c <<<"$sha256  $file.part" || { echo "build-flatpak: $url does not have the pinned SHA-256" >&2; exit 1; }
+        mv "$file.part" "$file"
+    fi
+done <"$OUT/archives.tsv"
+
+# The module's directory as flatpak-builder lays it out: the source directory, the
+# vendored crates in vendor/, each archive without its top directory below its dest.
+WORK="$OUT/work/general-commander"
+rm -rf "$OUT/work" "$OUT/build"
+mkdir -p "$WORK"
+cp -a "$OUT/source/." "$WORK/"
+cp -a "$OUT/vendor" "$WORK/vendor"
+while IFS=$'\t' read -r url sha256 dest; do
+    mkdir -p "$WORK/$dest"
+    tar -xJf "$DOWNLOADS/$sha256/$(basename "$url")" --strip-components=1 -C "$WORK/$dest"
+done <"$OUT/archives.tsv"
+
+echo "== build, without network"
+flatpak build-init "$OUT/build" "$APP" "$SDK" "$RUNTIME" "$BRANCH" >/dev/null
+mapfile -t environment < <(python3 -I - "$MANIFEST" <<'PY'
+import sys, yaml
+
+module = yaml.safe_load(open(sys.argv[1]))["modules"][0]
+for name, value in module.get("build-options", {}).get("env", {}).items():
+    print(f"--env={name}={value}")
+PY
+)
+mapfile -t commands < <(field modules.0.build-commands)
+if [[ "$DEV" == 1 ]]; then
+    # The dev release (.project-manager/release): the app with the feature dev-release,
+    # which holds the picker in an optimized build.
+    builds=0
+    for i in "${!commands[@]}"; do
+        if [[ "${commands[$i]}" == *"cargo build "* ]]; then
+            commands[i]+=" --features dev-release"
+            builds=$((builds + 1))
+        fi
+    done
+    [[ "$builds" == 1 ]] || { echo "build-flatpak: $builds cargo build commands in the manifest, one expected" >&2; exit 1; }
+fi
+for command in "${commands[@]}"; do
+    echo "+ $command"
+    flatpak build --die-with-parent --build-dir=/run/build/general-commander \
+        --bind-mount=/run/build/general-commander="$WORK" \
+        --env=FLATPAK_ID="$APP" --env=FLATPAK_DEST=/app --env=FLATPAK_ARCH="$ARCH" \
+        "${environment[@]}" "$OUT/build" sh -c "$command"
+done
+
+echo "== AppStream catalog"
+# What flatpak-builder's compose step writes, which neither the SDK nor this host has: the
+# metainfo as a catalog and its icon at 128 pixels. build-update-repo makes the repository's
+# appstream branch from them, for software centres, and publish.sh the channel page.
+install -Dm644 "$OUT/build/files/share/icons/hicolor/128x128/apps/$APP.png" \
+    "$OUT/build/files/share/app-info/icons/flatpak/128x128/$APP.png"
+mkdir -p "$OUT/build/files/share/app-info/xmls"
+python3 -I - "$OUT/build/files/share/metainfo/$APP.metainfo.xml" "$APP" <<'PY' \
+    | gzip -n >"$OUT/build/files/share/app-info/xmls/$APP.xml.gz"
+import sys
+import xml.etree.ElementTree as ET
+
+metainfo, app = sys.argv[1:3]
+component = ET.parse(metainfo).getroot()
+icon = ET.SubElement(component, "icon", type="cached", width="128", height="128")
+icon.text = f"{app}.png"
+catalog = ET.Element("components", version="0.16", origin=app)
+catalog.append(component)
+ET.indent(catalog)
+print('<?xml version="1.0" encoding="UTF-8"?>')
+print(ET.tostring(catalog, encoding="unicode"))
+PY
+
+mapfile -t permissions < <(field finish-args)
+if [[ "$DEV" == 1 ]]; then
+    # The picker finds Tasket's servers in their folder in the runtime dir. Their token, in
+    # the user's files, and the network for 127.0.0.1 are the app's already.
+    permissions+=("--filesystem=xdg-run/tasket:ro")
+fi
+flatpak build-finish "$OUT/build" --command="$(field command)" "${permissions[@]}" >/dev/null
+
+echo "== repository"
+if [[ -z "$KEY" ]]; then
+    KEY_HOME="$OUT/throwaway-key"
+    rm -rf "$KEY_HOME"
+    mkdir -m 700 "$KEY_HOME"
+    gpg --homedir "$KEY_HOME" --batch --quiet --passphrase '' \
+        --quick-gen-key 'General Commander test signing key, thrown away after the build <test@example.org>' ed25519 sign never
+    KEY="$(gpg --homedir "$KEY_HOME" --quiet --list-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')"
+    # Only the throwaway key's agent: a home given with --gpg-homedir keeps its own.
+    trap 'gpgconf --homedir "$KEY_HOME" --kill gpg-agent 2>/dev/null || true' EXIT
+fi
+sign=(--gpg-sign="$KEY" --gpg-homedir="$KEY_HOME")
+rm -rf "$OUT/repo"
+flatpak build-export "${sign[@]}" "$OUT/repo" "$OUT/build" stable >/dev/null
+flatpak build-update-repo "${sign[@]}" --title="General Commander, built locally" "$OUT/repo" >/dev/null
+gpg --homedir "$KEY_HOME" --export "$KEY" >"$OUT/repo-key.gpg"
+cat >"$OUT/general-commander.flatpakrepo" <<EOF
+[Flatpak Repo]
+Title=General Commander, built locally
+Url=file://$OUT/repo
+GPGKey=$(base64 -w0 "$OUT/repo-key.gpg")
+EOF
+echo "app/$APP/$ARCH/stable $(ostree --repo="$OUT/repo" rev-parse "app/$APP/$ARCH/stable")"
+echo "signed by $KEY"

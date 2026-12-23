@@ -49,6 +49,9 @@ tokio = { version = "=1.54.1", features = ["rt"] }
 
 [features]
 tasket = ["dep:tasket-probe", "dep:tasket-probe-macros"]
+# The dev release on hwnhub-dev, which .project-manager/release builds beside the standard
+# one (scripts/build-flatpak --dev): an optimized build that holds the picker on purpose.
+dev-release = ["tasket", "tasket-probe/dev-release"]
 
 [dev-dependencies]
 # Headless rendering for the view tests.
